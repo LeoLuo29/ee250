@@ -1,0 +1,5 @@
+# Laptop-side Python dependencies (Ubuntu VM, project venv).
+# After M0 passes, pin exact versions with:  pip freeze > requirements.lock
+numpy>=1.26
+pyserial>=3.5
+PySide6>=6.5

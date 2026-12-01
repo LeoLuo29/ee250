@@ -1,0 +1,502 @@
+
+This Document is the Engineering prompt of the final project. 
+
+
+Original prompt: don't edit_____________ 
+The general idea is to use esp32 to make an indoor GPS-like location system. 
+The idea is that there are multiple stationary esp32 in different corners of the room, 
+and there will be one mobile esp32 moving around. 
+The coordinates of the stationary esp32 are prerecorded and they send signals to the mobile esp32. 
+By measuring the time elapsed to send and receive signals to each stationary esp32, 
+the mobile esp32 calculates its relative distance and location in the room. 
+
+
+
+
+End of original prompt____________
+
+
+
+
+
+
+
+Generated Engineering Prompt. For AI record and refine purposes
+Below is the documentation for AI to edit and read
+______________
+
+DRAFT v0.4 (2026-11-30). Option A: WiFi FTM (802.11mc) round-trip ranging,
+3D, all computation on the mobile ESP32-S3, live Qt visualization.
+Changes from v0.3:
+  - A Qt desktop app (Python + PySide6) in the Ubuntu VM shows the mobile's
+    moving trace live, and replays logs. It reads the serial port, saves
+    logs, and mirrors the raw serial output (section 7.2).
+Changes from v0.2 to v0.3:
+  - The mobile is connected to the laptop by USB, computes x, y, z itself,
+    and prints them through ESP-IDF (idf.py monitor).
+  - No add-on sensors: the barometers and the reference node are removed,
+    so z comes from FTM only.
+  - No WiFi network, MQTT broker, or Flask server in the core system (MQTT
+    and Flask are now stretch goals).
+  - The Linux VM now hosts ESP-IDF and the analysis scripts.
+Items marked [TBD] are open decisions for the team.
+
+
+1. ROLE AND GOAL
+----------------
+You are helping build an indoor positioning system (IPS) for the EE250 final
+project. Fixed ESP32-S3 "anchors" sit at known 3D coordinates around a room.
+One mobile ESP32-S3 measures its distance to each anchor, computes its own
+3D position (x, y, z) ON THE DEVICE, and prints it over USB serial to a
+laptop running ESP-IDF's monitor (idf.py monitor).
+
+Distance comes from WiFi Fine Timing Measurement (FTM, IEEE 802.11mc). The
+radio hardware timestamps a round-trip exchange between the mobile (initiator)
+and each anchor (responder). The round trip cancels the clock offset between
+the two boards, so no clock synchronization is needed.
+
+Do NOT time packets in software (esp_timer around ESP-NOW/UDP). The software
+stack adds microseconds of jitter. Radio travels about 30 cm per ns, so that
+jitter is hundreds of meters of error.
+
+No add-on sensors. The only hardware is ESP32-S3 dev boards, USB cables, and
+USB power for the anchors. Everything is derived from FTM ranges and from
+the RSSI values the radio already reports.
+
+Expectation about z (state this in the README, do not hide it): a room is much
+shorter (about 2.5-3 m) than it is wide, so the anchors' vertical spread is
+small. With roughly 1-2 m of FTM ranging error, the z estimate is expected to
+be noticeably worse than x and y. The system therefore:
+  - places the anchors to maximize vertical spread (section 3),
+  - keeps z within the room's bounds,
+  - computes and prints its own predicted uncertainty in x, y, and z from
+    the anchor geometry (DOP, section 6.4),
+  - and reports measured vertical error separately from horizontal error
+    (section 8).
+
+
+2. COURSE CONSTRAINT (hard requirement)
+---------------------------------------
+Use only tools and techniques covered in the course book
+(https://bkrishnamachari.github.io/iot-book/). Used in the core system:
+  - Linux (Ubuntu VM), Bash, Git                       (Ch 2)
+  - Python 3, NumPy, type hints (laptop-side tools)    (Ch 3)
+  - RF propagation, path loss, multipath               (Ch 8)
+  - MAC / scheduling (one FTM session at a time), WiFi (Ch 9, Ch 10)
+  - ESP32-S3 SoC, FreeRTOS tasks, concurrency          (Ch 12)
+  - Filtering (median, moving average, EMA)            (Ch 13)
+Explicit exception, approved by the team (decided, not open):
+  - Qt for the visualization, through PySide6 (Qt for Python), including
+    its QtSerialPort module. Qt is not a course-book topic, and it is
+    confined to the display layer. All positioning logic stays in course-book tools
+    (C on the ESP32, NumPy on the laptop). Do not add other GUI or plotting
+    libraries (no matplotlib in the live app, no pyqtgraph) unless asked.
+Allowed for stretch goals only:
+  - MQTT: Mosquitto, paho-mqtt                         (Ch 7)
+  - HTTP, REST, JSON, Flask                            (Ch 6, Ch 7)
+  - scikit-learn                                       (Ch 14)
+  - Docker                                             (Ch 16)
+Not allowed: third-party positioning/RTLS libraries, external math libraries
+on the ESP32 (write the small solver yourself in C), add-on sensors, cloud
+services, or anything paid. If something outside this list seems necessary,
+stop and explain why instead of adding it.
+
+
+3. HARDWARE AND ENVIRONMENT
+---------------------------
+  - [TBD: 5 or 6] ESP32-S3 dev boards: 4 to 5 anchors and 1 mobile.
+    3D trilateration needs at least 4 anchors; 5 gives redundancy and better
+    z.
+  - Anchors: powered from USB wall adapters or power banks. No laptop is
+    needed after flashing.
+  - Mobile: connected by USB to the laptop, which powers it and receives the
+    serial output. It can only move as far as the cable reaches: [TBD: cable
+    length; USB 2.0 cables are usually rated up to about 5 m], or someone
+    carries the laptop. Keep the laptop BEHIND/BELOW the mobile, not between
+    it and the anchors, because the laptop and the person's body block and
+    reflect the signal.
+  - Laptop: Apple Silicon Mac running an Ubuntu 24.04 LTS (ARM64) virtual
+    machine, hypervisor [TBD: UTM / VMware Fusion / Parallels].
+      - ESP-IDF 6.1.0 is installed INSIDE the VM. Flashing and idf.py
+        monitor run there.
+      - USB passthrough of the ESP32-S3's serial port into the VM is
+        therefore REQUIRED. Some hypervisor backends cannot pass USB through,
+        so test this first (milestone M0). Fallback if passthrough fails:
+        flash and monitor from ESP-IDF on macOS, and copy logs into the VM
+        for analysis. Document which setup worked in the README.
+      - The ESP32-S3 shows up in Linux as /dev/ttyACM* (native USB) or
+        /dev/ttyUSB* (USB-UART bridge). Add the user to the "dialout" group.
+      - Python tools run in a venv inside the VM (Ubuntu 24.04 blocks
+        system-wide pip installs). Pin the dependencies in requirements.txt.
+      - The Qt app needs the VM's desktop session (the Ubuntu desktop
+        image). Install PySide6 with pip in the venv, and check in M0 that
+        it installs on ARM64 Linux. Fallback: PyQt6 from apt
+        (python3-pyqt6), keeping the code compatible with both by limiting
+        the imports to one module (tools/viz/qt_compat.py). If the window
+        misbehaves under Wayland, try QT_QPA_PLATFORM=xcb.
+      - The git repo lives on the VM's own disk (not a host-shared folder)
+        and is pushed to GitHub for backup.
+  - Firmware: ESP-IDF 6.1.0, C. CONFIG_ESP_WIFI_FTM_ENABLE must be set
+    (it is off by default).
+  - No WiFi router or internet is needed. The mobile never joins a network;
+    it only scans and runs FTM with the anchors.
+  - Room: [TBD: dimensions, e.g. 5 m x 4 m x 2.7 m]. All coordinates are
+    (x, y, z) in meters, with the origin at a floor corner and z up.
+  - Anchor layout: z depends entirely on this, so plan it BEFORE mounting
+    anything:
+      - The anchors must NOT all be at the same height. If they lie in one
+        plane, z cannot be solved (the solver can't tell above the plane
+        from below it).
+      - Spread them as far apart vertically as possible. For example, two
+        near the floor (about 0.2 m) and two near the ceiling (about 2.5 m),
+        in diagonally opposite corners, with a 5th at mid-height on a
+        different wall.
+      - Choose the final layout with the simulation tool in 6.5 (pick the
+        lowest predicted vertical error), then record the measured
+        coordinates.
+
+
+4. SYSTEM ARCHITECTURE
+----------------------
+  [Anchor ESP32-S3 x N]   softAP "IPS_ANCHOR_<id>", FTM responder,
+            ^             all on the same fixed channel
+            | FTM exchanges (802.11mc), one anchor at a time
+            v
+  [Mobile ESP32-S3]       station (not associated to any AP), FTM initiator.
+     - ranging task:      round-robin FTM + RSSI per anchor
+     - position task:     filters -> calibration -> 3D solver -> DOP
+     - output:            human-readable line + machine-readable CSV line
+            |
+            | USB serial
+            v
+  [Laptop -> Ubuntu VM]
+     - tools/viz/ (Qt app, the demo): owns the serial port; draws the live
+       trace in a top view and a side view; mirrors the raw serial text;
+       logs to CSV; can also replay any logged CSV
+     - idf.py monitor:    flashing and low-level debugging only
+     - tools/serial_logger.py: headless logging (same parser as the Qt app)
+     - tools/ (Python + NumPy): calibration fitting, config generation,
+       reference solver, layout simulation, evaluation
+
+Design decision: only ONE program can open the serial port at a time. In a
+live session the Qt app is that program. It shows the raw lines in a
+console panel, so idf.py monitor isn't needed during the demo, and it logs
+the same CSV that serial_logger.py writes. The serial-line parser is a
+single shared module (tools/ips_serial.py), used by both.
+
+Design decision: the position is computed on the mobile (as in the original
+prompt), but the mobile ALSO prints its raw ranges. That way every
+algorithm can be re-run offline in Python on logged data, and the C solver
+can be checked against the Python reference solver on identical input.
+
+Design decision: anchor coordinates and calibration live in ONE file,
+config/anchors.json. A script (tools/gen_config.py) generates the C header
+main/anchors_config.h from it. Never edit the header by hand. Changing an
+anchor's position means: edit the JSON, regenerate, reflash the mobile.
+
+
+5. FIRMWARE REQUIREMENTS
+------------------------
+5.1 Anchor (firmware/anchor/)
+  - Starts a softAP with SSID "IPS_ANCHOR_<id>", FTM responder enabled, and
+    the common fixed channel [TBD].
+  - The softAP is not for joining. Use a WPA2 password, and allow at most 1
+    connection; FTM does not require association.
+  - Anchor id and calibration offset (cm) are set in menuconfig/Kconfig.
+    Apply the offset through the ESP-IDF FTM responder offset API.
+  - Blinks an LED (the on-board LED) so we can see it is alive.
+
+5.2 Mobile (firmware/mobile/)
+  - Station mode, never associated. At startup, scan the fixed channel for
+    "IPS_ANCHOR_*", parse the id from the SSID, and look up its (x, y, z)
+    in anchors_config.h. Warn about anchors that are configured but missing,
+    or found but not configured.
+  - Ranging task (FreeRTOS): for each anchor in turn, start an FTM session
+    with a configurable frame count [TBD: try 16 / 32 / 64 in M1], wait for
+    the FTM report event, and record dist, RTT, RSSI, status, and the number
+    of valid frames. One session at a time, never concurrent.
+  - Position task (FreeRTOS), fed by a queue from the ranging task:
+    filtering (6.1), calibration (6.2), solving (6.3), DOP (6.4), output
+    (5.3).
+  - Re-scan automatically if an anchor keeps failing (e.g. it lost power).
+  - Target update rate: [TBD, aim for >= 1 full position per second].
+  - No dynamic allocation in the loops; fixed arrays sized MAX_ANCHORS = 8.
+
+5.3 Serial output format
+  Two kinds of lines. Everything else (ESP_LOG messages) may also appear,
+  and the logger ignores it.
+  - Human-readable, for idf.py monitor and the Qt app's raw console:
+      POS  x= 1.92 m  y= 2.41 m  z= 0.78 m  (+/- 0.4, 0.4, 1.1)  n=5  ok
+  - Machine-readable CSV, one line per measurement / per position:
+      RNG,<t_ms>,<anchor_id>,<dist_cm>,<rtt_ps>,<rssi>,<frames>,<status>
+      POS,<t_ms>,<method>,<x>,<y>,<z>,<sx>,<sy>,<sz>,<residual_m>,<n>,<flags>
+    method is one of "ftm3d", "fixedz", "rssi" (section 6.3). sx, sy, sz
+    are the DOP-predicted standard deviations. flags lists problems, e.g.
+    BAD_GEOMETRY, Z_CLAMPED, FEW_ANCHORS.
+  - A menuconfig option selects the output: human only / CSV only / both.
+
+5.4 API accuracy rule
+  - FTM struct fields, event names, and function signatures changed between
+    ESP-IDF versions. Check every API against the ESP-IDF 6.1.0 headers
+    (esp_wifi.h, esp_wifi_types*.h) and the official examples/wifi/ftm
+    example. Do not write API names from memory. If something cannot be
+    verified, say so in a comment.
+
+
+6. POSITION ALGORITHM (C on the mobile; NumPy reference in tools/)
+------------------------------------------------------------------
+Implement each step twice: once in Python/NumPy (tools/ips_ref.py, the
+reference, written and unit-tested FIRST), and once in C on the mobile. On
+the same logged ranges, the two must agree within 1 mm.
+
+6.1 Per-anchor filtering
+  - Drop sessions with status != ok.
+  - Median over the last 5 ranges, then an EMA (alpha in menuconfig).
+  - An anchor with no valid range in the last [TBD] s is excluded from the
+    solve.
+
+6.2 Calibration
+  - Apply the per-anchor linear correction d_true = a_i * d_meas + b_i from
+    anchors_config.h (fitted in section 8).
+
+6.3 Solvers
+  "ftm3d" (primary): full 3D position from the FTM ranges.
+    - Linear initial guess: subtract anchor 0's sphere equation from the
+      others. Each row of A [x y z]^T = b is:
+        2(x_i-x_0) x + 2(y_i-y_0) y + 2(z_i-z_0) z
+          = d_0^2 - d_i^2 + |p_i|^2 - |p_0|^2
+      Solve the 3x3 normal equations (A^T A) p = A^T b in double precision,
+      using Gaussian elimination with partial pivoting or Cholesky. Require
+      >= 4 anchors.
+    - Refinement: 5-10 Gauss-Newton iterations on the nonlinear range
+      residuals r_i = |p - p_i| - d_i, with Jacobian rows
+      (p - p_i)/|p - p_i|. After each step, clamp p to the room bounds
+      (0..L, 0..W, 0..H). If z was clamped, set the Z_CLAMPED flag.
+    - Geometry check: if A^T A is singular or badly conditioned (threshold
+      [TBD]), set BAD_GEOMETRY and do not print a z value.
+  "fixedz" (fallback / comparison): assume the mobile is at a fixed height
+    Z_ASSUMED (menuconfig, e.g. table height). Convert each range to its
+    horizontal part, r_i = sqrt(max(d_i^2 - (Z_ASSUMED - z_i)^2, 0)), and
+    solve 2D (x, y) the same way with >= 3 anchors. This shows how much
+    better x and y get when z doesn't have to be estimated.
+  "rssi" (baseline): ranges from the log-distance path-loss model,
+    d = d0 * 10^((P0_i - RSSI)/(10 n_i)), then the same pipeline as ftm3d.
+
+6.4 Uncertainty (DOP)
+  - At the solution, using the unit-vector Jacobian J (rows
+    (p - p_i)/|p - p_i|), compute Q = (J^T J)^-1.
+  - Predicted standard deviations: sx = sigma_r sqrt(Q_xx),
+    sy = sigma_r sqrt(Q_yy), sz = sigma_r sqrt(Q_zz). Here sigma_r is the
+    typical range error measured in calibration (menuconfig).
+  - Print sx, sy, sz with every position. Section 8 checks them against the
+    real errors.
+
+6.5 Anchor layout simulation (tools/layout_sim.py, before mounting anchors)
+  - Monte Carlo: for each candidate layout, simulate ranges with noise
+    sigma_r plus a positive bias for blocked paths, solve with ips_ref.py,
+    and report the predicted horizontal and vertical error over a grid of
+    points in the room.
+  - Use it to choose the anchor heights, and include its plot in the
+    report.
+
+
+7. LAPTOP TOOLS (Python, in the Ubuntu VM)
+------------------------------------------
+7.1 Command-line tools
+  - tools/ips_serial.py: the ONE parser for RNG/POS lines (section 5.3).
+    It returns typed records and ignores everything else. It has unit
+    tests, including malformed and partial lines.
+  - tools/serial_logger.py: headless logger. It reads the mobile's serial
+    port (pyserial, which ships with ESP-IDF's Python environment), parses
+    the lines with ips_serial.py, and saves them to CSV with a session name
+    and the ground-truth point label passed on the command line.
+    Note: only one program can hold the port at a time, whether that is
+    idf.py monitor, the logger, or the Qt app.
+  - tools/calib.py: fits a_i, b_i per anchor, sigma_r, and the RSSI model
+    (P0_i, n_i) from calibration logs, and writes them into
+    config/anchors.json.
+  - tools/gen_config.py: config/anchors.json -> main/anchors_config.h.
+  - tools/ips_ref.py: NumPy reference implementation of section 6.
+  - tools/layout_sim.py: section 6.5.
+  - eval/evaluate.py: section 8.
+
+7.2 Qt visualization (tools/viz/, Python + PySide6)
+  Purpose: show the mobile ESP32's MOVING TRACE live, for the demo and for
+  debugging. It must stay smooth at the full update rate.
+
+  Input sources (chosen in the UI or on the command line):
+    - Live: QtSerialPort on the mobile's port (/dev/ttyACM* or
+      /dev/ttyUSB*), at the baud rate from menuconfig. It is event-driven
+      (readyRead), with no busy loop, and never blocks the UI thread. It
+      buffers partial lines until a newline arrives.
+    - Replay: any CSV from serial_logger.py or from the app's own logs,
+      with play/pause, speed (0.5x-8x), and a time slider. This lets us
+      develop and demo the app without hardware.
+
+  Window layout:
+    - Top view (x-y), drawn to scale from the room size and anchor
+      coordinates in config/anchors.json:
+        - the room outline and a 1 m grid;
+        - the anchors as labeled markers showing id and height, greyed out
+          when they are not in the current solve;
+        - the current position as a large dot, with its uncertainty
+          ellipse (sx, sy);
+        - the TRACE: a polyline of the last N seconds (configurable,
+          default 30 s) that fades with age, with the raw POS points as
+          small dots under it;
+        - in evaluation sessions, the ground-truth point shown as a cross.
+    - Side view (x-z), the same way, with the room height and the z
+      uncertainty (sz) as a vertical bar. In fixedz mode it shows the
+      assumed height line.
+    - A z-over-time strip chart (last N seconds) under the views, because
+      z is the noisiest axis.
+    - Side panel:
+        - per-method toggles (ftm3d / fixedz / rssi), each method with its
+          own color, so they can be compared on the same trace;
+        - the live numbers: x, y, z, sx, sy, sz, the anchors used, the
+          update rate (Hz), and the flags (BAD_GEOMETRY, Z_CLAMPED, ...);
+        - a per-anchor range table (latest filtered range, RSSI, status,
+          time since the last valid range);
+        - buttons: clear trace, start/stop logging, save a screenshot (PNG
+          for the report).
+    - A raw console panel (collapsible) mirroring every serial line, with
+      a pause button. This replaces idf.py monitor during demos.
+
+  Implementation rules:
+    - Draw with QPainter in custom QWidgets (or QGraphicsView). No extra
+      plotting libraries.
+    - Keep the UI separate from the logic: parsing comes from ips_serial.py,
+      and coordinates and transforms are pure functions with unit tests
+      (world meters <-> pixels, with y pointing up).
+    - Keep the trace in a ring buffer (collections.deque with maxlen).
+      Redraw on a QTimer at about 30 fps, not on every serial line.
+    - Optional "re-solve" toggle in replay mode: recompute positions from
+      the RNG lines with ips_ref.py (for example with different filter
+      settings) and draw them next to the on-device POS.
+    - It must keep working if the board is unplugged and plugged back in:
+      show "disconnected" and reconnect automatically.
+    - Command line, for example:
+        python -m tools.viz --port /dev/ttyACM0 --config config/anchors.json
+        python -m tools.viz --replay eval/logs/session3.csv
+
+
+8. CALIBRATION AND EVALUATION
+-----------------------------
+  Calibration (per anchor):
+    - Place the mobile at 1, 2, 3, and 4 m line-of-sight from the anchor and
+      log >= 50 RNG samples at each distance.
+    - Measure ground truth with a tape measure from antenna to antenna, as a
+      straight-line 3D distance (not along the floor).
+    - Run calib.py, then gen_config.py, then reflash the mobile.
+    - Record sigma_r (the remaining range error after correction) and the
+      effect of the FTM frame count (16 / 32 / 64) on accuracy and update
+      rate.
+  Evaluation:
+    - Mark a grid of [TBD: about 9 to 12] ground-truth (x, y) points with
+      tape, and measure each at [TBD: 2 to 3] heights (e.g. floor, table
+      about 0.75 m, shelf/tripod about 1.5 m).
+    - At each point, log 30 s with serial_logger.py. Re-run every method
+      (ftm3d, fixedz, rssi) offline with ips_ref.py on the same RNG lines,
+      and confirm that the on-device POS lines match.
+    - eval/evaluate.py reports, per point and per method:
+        - horizontal error sqrt(dx^2 + dy^2),
+        - vertical error |dz| (ftm3d only),
+        - full 3D error,
+      each as mean, median, and 90th percentile, plus error CDF plots.
+    - It also checks the DOP prediction: is the real error within about 2x
+      the predicted sx, sy, sz in most samples?
+    - Also test 2 non-line-of-sight cases (a person standing between the
+      boards, the mobile held close to the body).
+
+
+9. REPO LAYOUT
+--------------
+  project/
+    firmware/anchor/       ESP-IDF project
+    firmware/mobile/       ESP-IDF project (main/anchors_config.h is
+                           GENERATED; do not edit it)
+    config/anchors.json    anchor coordinates + calibration (single source
+                           of truth)
+    tools/                 ips_serial.py, serial_logger.py, calib.py,
+                           gen_config.py, ips_ref.py, layout_sim.py
+    tools/viz/             Qt visualization app (__main__.py, qt_compat.py,
+                           views, serial source, replay source)
+    eval/                  evaluate.py, logged CSVs, plots
+    tests/                 unit tests for ips_ref.py, ips_serial.py, the
+                           config generator, and the viz coordinate
+                           transforms
+    README.md              VM + USB passthrough setup, build/flash/monitor
+                           steps, demo instructions, known limitations
+
+
+10. MILESTONES (do these in order; stop and report after each)
+--------------------------------------------------------------
+  M0  Toolchain: ESP-IDF 6.1.0 in the Ubuntu VM, with USB passthrough
+      working. Proof: flash hello_world to the mobile S3 and see its output
+      in idf.py monitor inside the VM. If this fails, use the macOS
+      fallback from section 3 and document it. Also confirm that PySide6
+      installs and that a blank Qt window opens in the VM.
+  M1  One anchor + the mobile: FTM distances printed over serial. Confirm
+      that the mobile can range without joining the anchor's network. Try
+      frame counts 16 / 32 / 64. Gives our first accuracy numbers.
+  M2  ips_ref.py + unit tests on synthetic data, and layout_sim.py. Choose
+      the anchor layout. Have layout_sim.py also write a synthetic
+      "walking" CSV in the real log format, which feeds M2b.
+  M2b Qt app in replay mode on the synthetic CSV: views, trace, side
+      panel, screenshots. This can be built in parallel with the firmware
+      because it needs no hardware.
+  M3  Calibration pipeline: serial_logger, calib, gen_config, reflash.
+  M4  All anchors ranged round robin; filtered + calibrated ranges printed.
+  M5  On-device solver (ftm3d, fixedz, rssi) + DOP, with POS lines printed
+      and checked against ips_ref.py on logged data.
+  M5b Qt app in live mode: QtSerialPort source, logging, raw console,
+      reconnect after unplugging. Demo walk-through recorded.
+  M6  Full evaluation and plots.
+  Stretch goals:
+    - A 3D view in the Qt app (e.g. Qt's 3D graphs module), only after the
+      2D views are solid.
+    - A laptop-side bridge: serial -> MQTT (Mosquitto + paho, Ch 7) ->
+      Flask live map (Ch 6), so other devices can view the position.
+    - ML correction of the reflection bias (scikit-learn regression on
+      logged data, Ch 14).
+    - Option B (ultrasound) for accurate z, which would need add-on
+      hardware.
+
+
+11. QUALITY RULES
+-----------------
+  - C: no dynamic allocation in loops, double precision in the solver,
+    every function that can fail returns a status, and there are no magic
+    numbers (they go in menuconfig or anchors.json).
+  - Python: type hints, small pure functions, no global state.
+  - Unit tests for ips_ref.py with synthetic noisy data, including:
+      - coplanar anchors (must flag BAD_GEOMETRY);
+      - fewer than 4 anchors;
+      - a point outside the room (must clamp and flag);
+      - the fixedz clamp case;
+      - DOP values against a hand-computed small example.
+  - Explain non-obvious design decisions in comments or the README.
+  - When unsure about hardware behavior, say so and propose a quick test
+    instead of guessing.
+
+
+12. OPEN DECISIONS [TBD]
+------------------------
+  - Number of boards, room size, and each anchor's (x, y, z), chosen with
+    layout_sim.py.
+  - The common WiFi channel for the anchors.
+  - USB cable length, or whether someone carries the laptop.
+  - Hypervisor and USB passthrough (or the macOS fallback).
+  - Z_ASSUMED for the fixedz method.
+  - FTM frame count (accuracy vs update rate).
+  - Target accuracy for the demo (proposal: ftm3d median horizontal error
+    < 1.5 m; report vertical error as measured, with no promise until
+    after M1/M2).
+  - Whether to include the MQTT/Flask stretch goal, for more course-topic
+    coverage.
+  - Trace length (seconds) and colors per method in the Qt app.
+
+
+
+
+End of AI prompt_______________

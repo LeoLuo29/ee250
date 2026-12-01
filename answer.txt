@@ -1,0 +1,50 @@
+QUESTION 1:
+- WHAT ARE THE DENOMINATIONS OF THE US COINS FROM THE GREEN, BLUE, AND ORANGE DISTRIBUTIONS?
+Matching each peak to the closest weight in the coin table: green (about 2.5 g) is the cent, blue (about 5 g) is the nickel, and orange (about 8 g) is the dollar coin (8.1 g).
+
+
+- CAN YOU THINK WHY THE COINS FROM THE SAME DENOMINATION MIGHT SHOW VARIATION IN WEIGHT, ALTHOUGH
+THEY ARE SPECIFIED TO BE OF THE SAME WEIGHT?
+Used and wearout coins, or inaccuracy and inconsistancy when measuring the samples. 
+
+
+- IF YOUR VENDING MACHINE HAD A WEIGHT SENSOR, HOW WOULD YOU USE THE WEIGHT OF A COIN THAT WAS JUST
+INSERTED TO FIND THE DENOMINATION?
+The three distributions don't overlap, so I would set weight thresholds in the gaps between them. Under about 3.75 g is a cent, between about 3.75 g and 6.5 g is a nickel, and over about 6.5 g is a dollar coin. A weight far outside all three ranges could be rejected as not a valid coin.
+
+
+QUESTION 2:
+- WE CAN SHINE LIGHT ON THE COIN AND MEASURE THE REFLECTED AMOUNT OF LIGHT, WHICH SHOULD BE PROPORTIONAL (DIRECTLY OR IN SOME NON-LINEAR WAY) TO THE SIZE/AREA OF THE COIN. CAN YOU REASON WHICH SENSOR ON THE GROVE PI KIT CAN BE USED FOR THIS PURPOSE?
+The Grove light sensor. It contains a photoresistor whose resistance changes with the amount of light hitting it, and the GrovePi reads this as an analog value. A larger coin reflects more light back to the sensor, so the reading gives a measure of the coin's size. An LED from the kit could be used as the light source.
+
+
+QUESTION 3:
+- WHICH OF THE FOLLOWING DATASETS ARE LINEARLY SEPARABLE? JUSTIFY YOUR ANSWER
+
+A, C, and D are linearly separable. B, E, and F are not.
+A: Yes. Blue is in the lower left and orange is in the upper right, with a wide gap, so many lines work.
+B: No. The classes overlap. An orange point near 12, 10.5 sits among blue points, and a blue point near 7, 13 sits right next to an orange point, so no single line can put each class on its own side.
+C: Yes. A nearly vertical line around x1 = 6.3 has all blue points on the left and all orange points on the right.
+D: Yes, but with a small margin. A downward-sloping line can pass just below the orange point near 3, 7 and just above the blue point near 4.7, 5 which leaves all blue points on one side and all orange points on the other.
+E: No. The classes form an XOR pattern, with orange in the upper right and lower left and purple in the upper left and lower right. A line can't separate opposite corners from the other two.
+F: No. The orange cluster is in the center and purple surrounds it on all sides, so any line through the data has purple points on both sides.
+
+
+QUESTION 4:
+- SOMETIMES WE NEED MORE THAN A SIMPLE HYPERPLANE TO SEPARATE THE DATASETS OF THE TWO CLASSES. WHAT ARE SOME OTHER SIMPLE GEOMETRIC ENTITIES OTHER THAN A SIMPLE PLANE/LINE THAT CAN BE USED TO SEPARATE SOME OF THE DATA POINTS THAT WERE NOT LINEARLY SEPARABLE?
+The hint equations represent these curves:
+
+(x-h)^2 + (y-k)^2 = r^2 is a circle
+(ax+by+c)(Ax+By+C) = 0 is a pair of straight lines
+(y-k)^2 = 4a(x-h) is a parabola
+(x-h)^2/a^2 + (y-k)^2/b^2 = 1 is an ellipse. the y term is printed without the square in the lab, but the ellipse equation has it squared
+(x-h)(y-k) = c is a rectangular hyperbola
+A circle or ellipse could separate dataset F by enclosing the orange cluster in the center. A pair of lines or a hyperbola could separate dataset E, since they split the plane so that opposite corners fall in the same class. A parabola could work when one class curves around the other
+
+
+QUESTION 5:
+- FOR THE EXAMPLE SHOWN IN THE FIGURE, WHAT IS APPROXIMATELY THE OUTPUT OF THE NEURON?
+
+The output is approximately 0.98.
+Sum: z = w0 + X^T W = -2 + (2)(1) + (1)(-2) + (2)(3) = -2 + 2 - 2 + 6 = 4
+Sigmoid: y = 1 / (1 + e^-4) = 1 / 1.0183 = 0.982

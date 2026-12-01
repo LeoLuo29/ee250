@@ -1,0 +1,7 @@
+# Shared defaults for every anchor. Per-anchor values (ID, offset) live in
+# anchors/anchorN.defaults and are layered on top by flash_anchor.sh.
+CONFIG_IDF_TARGET="esp32s3"
+
+# FTM is off by default in ESP-IDF; the anchor is an FTM responder.
+CONFIG_ESP_WIFI_FTM_ENABLE=y
+CONFIG_ESP_WIFI_FTM_RESPONDER_SUPPORT=y

@@ -1,0 +1,92 @@
+menu "IPS station (anchor)"
+
+    config IPS_ANCHOR_ID
+        int "Anchor ID"
+        range 0 7
+        default 0
+        help
+            Unique number for this anchor. The SoftAP is named
+            <SSID prefix><ID> (e.g. IPS_ANCHOR_2), and the mobile looks up this
+            anchor's (x, y, z) in config/anchors.json by this ID.
+            Normally set by anchors/anchorN.defaults, not by hand.
+
+    config IPS_SSID_PREFIX
+        string "SSID prefix"
+        default "IPS_ANCHOR_"
+        help
+            The mobile finds anchors by scanning for SSIDs that start with this
+            prefix. Must match the mobile firmware.
+
+    config IPS_AP_PASSWORD
+        string "SoftAP WPA2 password (8 to 63 characters)"
+        default "ips-anchor-0000"
+        help
+            Nobody needs to join an anchor: FTM ranging works without
+            connecting. The password only keeps other devices from joining.
+
+    config IPS_WIFI_CHANNEL
+        int "WiFi channel (must be the same on every anchor)"
+        range 1 13
+        default 6
+        help
+            All anchors share one channel so the mobile can range to all of
+            them without hopping. With country code US, use 1 to 11.
+
+    config IPS_COUNTRY_CODE
+        string "WiFi country code"
+        default "US"
+
+    choice IPS_BANDWIDTH
+        prompt "Channel bandwidth"
+        default IPS_BANDWIDTH_20
+        help
+            40 MHz can give finer FTM timing but is more sensitive to
+            interference. Compare both in milestone M1.
+
+        config IPS_BANDWIDTH_20
+            bool "20 MHz"
+        config IPS_BANDWIDTH_40
+            bool "40 MHz"
+    endchoice
+
+    config IPS_FTM_OFFSET_CM
+        int "FTM responder offset (cm)"
+        range -2000 2000
+        default 0
+        help
+            Fixed offset the responder adds to its timestamps
+            (esp_wifi_ftm_resp_set_offset). The plan is to keep this at 0 and
+            do all calibration on the mobile (a linear fit per anchor), so it
+            stays in one place. If you do use it: per the ESP-IDF FTM example
+            README, set it to the distance the mobile reports at zero
+            distance (cm0); a positive offset makes reported distances
+            shorter by that amount. Verify once with a tape measure.
+
+    config IPS_HEARTBEAT_PERIOD_S
+        int "Heartbeat period (seconds)"
+        range 1 60
+        default 5
+        help
+            How often the anchor prints its status line and blinks its LED.
+
+    config IPS_STATUS_LED_ENABLED
+        bool "Blink a plain LED on a GPIO"
+        default n
+        help
+            Blinks (anchor ID + 1) times every heartbeat, so you can tell the
+            anchors apart physically. Only for a plain LED: the RGB LED on
+            ESP32-S3-DevKitC boards is an addressable LED and does not work
+            with this option.
+
+    config IPS_STATUS_LED_GPIO
+        int "LED GPIO number"
+        depends on IPS_STATUS_LED_ENABLED
+        range 0 48
+        default 2
+
+    config IPS_STATUS_LED_ACTIVE_HIGH
+        bool "LED is on when the GPIO is high"
+        depends on IPS_STATUS_LED_ENABLED
+        default y
+
+endmenu

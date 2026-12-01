@@ -1,0 +1,93 @@
+# Visualizer (C++ / Qt 6)
+
+A desktop app that shows the mobile ESP32's position live, as a moving trace.
+It reads the mobile's serial output over USB, the machine-readable `RNG,...`
+and `POS,...` lines (engineering prompt, section 5.3).
+
+- **Top view (x-y)** and **side view (x-z)**, drawn to scale from
+  `config/anchors.json`. Each shows:
+  - the room with a 1 m grid;
+  - the anchors, greyed out when they have had no good range for 2 s;
+  - a fading trace per method (FTM 3D / FTM fixed-z / RSSI), and the current
+    position with its 1-sigma uncertainty ellipse.
+- **z over time** strip chart, because z is the noisiest axis.
+- **Side panel:**
+  - method toggles;
+  - live x / y / z ± sigma, residual and flags;
+  - the update rate;
+  - a per-anchor table: distance, RSSI, status and age.
+- **Connections panel**:
+  - **Mobile** (the board on the serial port): *not connected* (red),
+    *port open, but no data* or *receiving text, but no RNG/POS lines*
+    (amber), *this board is a STATION, not the mobile* (red, when it sees
+    `ANCHOR`/`HB` lines), or *connected, receiving data* (green), plus the
+    port, the age of the last data and a hint.
+  - **Each station (anchor)**, judged from the mobile's FTM ranges: *linked*
+    (good range in the last 2 s), *failing* (the mobile tries but sessions
+    fail), *lost* (no range for 5 s), *not found* (never ranged), or
+    *unknown* (grey, while the mobile isn't sending data). The anchor
+    markers in the views and the table's Status column use the same colors;
+    hover the status for the last raw FTM status.
+- **Raw serial console**, which replaces `idf.py monitor` while the visualizer runs.
+- **Logging** to `eval/logs/<timestamp>_<label>.csv` (one RNG/POS line per row,
+  flushed every line), **screenshots** to `eval/screenshots/`, and **replay** of
+  any log with pause, speed and a seek slider.
+
+## Build
+
+Needs Qt 6.5 or newer with the SerialPort module. On this Mac it comes from
+Homebrew (`brew install qt`):
+
+```bash
+cd project/visual
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j8
+./build/ips_visual_tests          # unit tests (parser, config, transform, model)
+```
+
+If CMake can't find Qt, add `-DCMAKE_PREFIX_PATH=$(brew --prefix qt)`.
+
+## Run (from the terminal)
+
+```bash
+./build/ips_visual --list-ports                 # find the board
+./build/ips_visual                              # live, auto-detects an ESP32 USB port
+./build/ips_visual --port /dev/cu.usbmodem1101  # live, explicit port
+./build/ips_visual --replay ../eval/logs/20261201-101500_P3.csv --speed 4
+```
+
+Useful options:
+
+| Option | Meaning |
+|---|---|
+| `--baud 115200` | Serial baud rate (default 115200) |
+| `--config FILE` | Room + anchors (default `../config/anchors.json`) |
+| `--trail 30` | Trace length in seconds (also adjustable in the window) |
+| `--truth X,Y,Z` | Mark the ground-truth point (evaluation runs) |
+| `--log --label P3_h075` | Start logging immediately, with a label in the file name |
+
+**Only one program can open the serial port at a time.** Close `idf.py monitor`
+before starting the visualizer, and the other way round.
+
+Auto-detect picks the first port whose USB vendor is Espressif (native USB),
+CP210x, CH34x or FTDI. Opening the port may reset the board once, the same as
+`idf.py monitor` does. If the board is unplugged, the app shows
+"disconnected" and reconnects by itself.
+
+## Code layout
+
+| File | Purpose |
+|---|---|
+| `src/records.*` | Parser for RNG/POS lines (same format as `tools/ips_serial.py`) |
+| `src/roomconfig.*` | Loads and validates `config/anchors.json` |
+| `src/viewtransform.h` | Meters to pixels, y up |
+| `src/tracemodel.*` | Trails, latest positions and ranges, update rate (no GUI) |
+| `src/sources.*` | Serial port (with reconnect) and log replay |
+| `src/planeview.*`, `src/zstripview.*` | Custom-painted views (QPainter) |
+| `src/mainwindow.*` | Window, side panel, console, logging, screenshots |
+| `src/main.cpp` | Command-line options |
+| `tests/test_core.cpp` | Qt Test unit tests for the non-GUI core |
+
+`records`, `roomconfig`, `viewtransform` and `tracemodel` form the
+`ips_core` library, which uses only Qt Core and is shared by the app and the
+tests.
