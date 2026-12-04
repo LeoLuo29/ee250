@@ -1,0 +1,173 @@
+menu "IPS mobile"
+
+    menu "Anchors and WiFi"
+
+        config IPS_SSID_PREFIX
+            string "Anchor SSID prefix"
+            default "IPS_ANCHOR_"
+            help
+                The mobile scans for access points whose SSID starts with this
+                prefix and reads the anchor ID from the rest ("IPS_ANCHOR_2"
+                is anchor 2). Must match the station firmware.
+
+        config IPS_WIFI_CHANNEL
+            int "Anchor WiFi channel"
+            range 1 13
+            default 6
+            help
+                The channel all anchors use (station firmware's
+                IPS_WIFI_CHANNEL). Only this channel is scanned, which keeps
+                each re-scan short.
+
+        config IPS_COUNTRY_CODE
+            string "WiFi country code"
+            default "US"
+
+        config IPS_RESCAN_PERIOD_S
+            int "Re-scan for missing anchors every (s)"
+            range 2 300
+            default 10
+            help
+                While some configured anchor hasn't been found (or was
+                dropped), scan again this often. A scan pauses ranging for
+                roughly 100 ms.
+
+        config IPS_DROP_AFTER_FAILS
+            int "Drop an anchor after this many failed sessions in a row"
+            range 1 100
+            default 8
+            help
+                A dropped anchor is looked for again at the next re-scan
+                (e.g. after it lost power and came back).
+
+    endmenu
+
+    menu "FTM ranging"
+
+        choice IPS_FTM_FRAMES
+            prompt "FTM frames per session"
+            default IPS_FTM_FRAMES_16
+            help
+                More frames average out more noise but take longer, which
+                lowers the update rate. Compare 16 / 32 / 64 in milestone M1.
+
+            config IPS_FTM_FRAMES_8
+                bool "8"
+            config IPS_FTM_FRAMES_16
+                bool "16"
+            config IPS_FTM_FRAMES_24
+                bool "24"
+            config IPS_FTM_FRAMES_32
+                bool "32"
+            config IPS_FTM_FRAMES_64
+                bool "64"
+        endchoice
+
+        config IPS_FTM_FRAMES
+            int
+            default 8 if IPS_FTM_FRAMES_8
+            default 16 if IPS_FTM_FRAMES_16
+            default 24 if IPS_FTM_FRAMES_24
+            default 32 if IPS_FTM_FRAMES_32
+            default 64 if IPS_FTM_FRAMES_64
+
+        config IPS_FTM_BURST_PERIOD
+            int "FTM burst period (x 100 ms, 0 = no preference)"
+            range 0 100
+            default 0
+            help
+                wifi_ftm_initiator_cfg_t.burst_period. 0 lets the responder
+                pick; per esp_wifi.h an unassociated initiator usually gets a
+                single ASAP burst anyway.
+
+        config IPS_FTM_TIMEOUT_MS
+            int "Give up on one FTM session after (ms)"
+            range 100 20000
+            default 2000
+
+        config IPS_FTM_MAX_RANGE_CM
+            int "Reject FTM distances above (cm)"
+            range 100 100000
+            default 3000
+            help
+                Anything longer than this can't be a real distance indoors
+                (e.g. a wrapped-around negative RTT). Such sessions are
+                logged with status "range_bad" and not used.
+
+    endmenu
+
+    menu "Filtering and solving"
+
+        config IPS_EMA_ALPHA_PCT
+            int "EMA weight of each new median (%)"
+            range 1 100
+            default 40
+            help
+                Higher follows movement faster but is noisier. 100 = no
+                smoothing beyond the median of 5.
+
+        config IPS_STALE_MS
+            int "Leave an anchor out of the solve if its last good range is older than (ms)"
+            range 200 60000
+            default 3000
+
+        config IPS_SIGMA_R_CM
+            int "Typical FTM range error, sigma_r (cm)"
+            range 1 2000
+            default 100
+            help
+                Used to turn geometry (DOP) into predicted x/y/z errors.
+                Replace with the value measured in calibration (section 8).
+
+        config IPS_RSSI_SIGMA_CM
+            int "Typical RSSI range error (cm)"
+            range 1 5000
+            default 300
+
+        config IPS_Z_ASSUMED_CM
+            int "Assumed mobile height for the fixedz method (cm)"
+            range 0 1000
+            default 75
+            help
+                E.g. table height. Also used for x/y when the anchor layout
+                can't resolve z (BAD_GEOMETRY).
+
+        config IPS_GN_MAX_ITER
+            int "Gauss-Newton iterations (max)"
+            range 0 50
+            default 10
+
+        config IPS_COND_MAX
+            int "Largest allowed condition number of the linear system"
+            range 10 10000000
+            default 10000
+            help
+                Above this, the anchors are treated as (nearly) coplanar:
+                z is not reported and the BAD_GEOMETRY flag is set.
+
+        config IPS_METHOD_FIXEDZ
+            bool "Also compute the fixedz method"
+            default y
+
+        config IPS_METHOD_RSSI
+            bool "Also compute the RSSI method (baseline)"
+            default y
+
+    endmenu
+
+    choice IPS_OUTPUT
+        prompt "Serial output"
+        default IPS_OUTPUT_BOTH
+        help
+            CSV lines (RNG,... / POS,...) are what the visualizer and the
+            Python tools read. Human-readable lines are for idf.py monitor.
+
+        config IPS_OUTPUT_BOTH
+            bool "CSV and human-readable"
+        config IPS_OUTPUT_CSV
+            bool "CSV only"
+        config IPS_OUTPUT_HUMAN
+            bool "Human-readable only"
+    endchoice
+
+endmenu

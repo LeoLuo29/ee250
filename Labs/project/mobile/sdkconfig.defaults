@@ -1,0 +1,10 @@
+# Mobile (FTM initiator) defaults. Change per-build settings in menuconfig
+# under "IPS mobile".
+CONFIG_IDF_TARGET="esp32s3"
+
+# FTM is off by default in ESP-IDF; the mobile is an FTM initiator.
+CONFIG_ESP_WIFI_FTM_ENABLE=y
+CONFIG_ESP_WIFI_FTM_INITIATOR_SUPPORT=y
+
+# Serial runs at 115200 (what the visualizer expects by default).
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200

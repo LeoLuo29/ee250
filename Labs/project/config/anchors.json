@@ -1,11 +1,16 @@
 {
-  "_comment": "PLACEHOLDER layout. Replace room size and every anchor's x, y, z (meters, origin at a floor corner, z up) with measured values, and fill in each bssid from the anchor's ANCHOR,... boot line. Anchors must NOT all be at the same height.",
+  "_comment": "PLACEHOLDER layout. Replace room size and every anchor's x, y, z (meters, origin at a floor corner, z up) with measured values, and fill in each bssid from the anchor's ANCHOR,... boot line. Anchors must NOT all be at the same height. cal (d_true = a * d_meas + b_m) and rssi (p0_dbm = RSSI at 1 m, n = path-loss exponent) are per-anchor calibration; until calibrated, leave a=1, b_m=0. The mobile firmware's build turns this file into anchors_config.h automatically.",
   "room": { "x": 5.0, "y": 4.0, "z": 2.7 },
   "anchors": [
-    { "id": 0, "bssid": "", "x": 0.0, "y": 0.0, "z": 0.2 },
-    { "id": 1, "bssid": "", "x": 5.0, "y": 0.0, "z": 2.5 },
-    { "id": 2, "bssid": "", "x": 5.0, "y": 4.0, "z": 0.2 },
-    { "id": 3, "bssid": "", "x": 0.0, "y": 4.0, "z": 2.5 },
-    { "id": 4, "bssid": "", "x": 2.5, "y": 0.0, "z": 1.3 }
+    { "id": 0, "bssid": "", "x": 0.0, "y": 0.0, "z": 0.2,
+      "cal": { "a": 1.0, "b_m": 0.0 }, "rssi": { "p0_dbm": -40.0, "n": 2.5 } },
+    { "id": 1, "bssid": "", "x": 5.0, "y": 0.0, "z": 2.5,
+      "cal": { "a": 1.0, "b_m": 0.0 }, "rssi": { "p0_dbm": -40.0, "n": 2.5 } },
+    { "id": 2, "bssid": "", "x": 5.0, "y": 4.0, "z": 0.2,
+      "cal": { "a": 1.0, "b_m": 0.0 }, "rssi": { "p0_dbm": -40.0, "n": 2.5 } },
+    { "id": 3, "bssid": "", "x": 0.0, "y": 4.0, "z": 2.5,
+      "cal": { "a": 1.0, "b_m": 0.0 }, "rssi": { "p0_dbm": -40.0, "n": 2.5 } },
+    { "id": 4, "bssid": "", "x": 2.5, "y": 0.0, "z": 1.3,
+      "cal": { "a": 1.0, "b_m": 0.0 }, "rssi": { "p0_dbm": -40.0, "n": 2.5 } }
   ]
 }
