@@ -2,8 +2,8 @@
 
 #include "style.h"
 
+#include <QFontMetricsF>
 #include <QPainter>
-#include <QPolygonF>
 
 #include <cmath>
 
@@ -46,7 +46,6 @@ void PlaneView::paintEvent(QPaintEvent *) {
     p.fillRect(rect(), Qt::white);
     const ViewTransform tf = ViewTransform::fit(m_room->sizeX, m_vSize, width(), height(), 40);
     drawRoom(p, tf);
-    drawAnchors(p, tf);
     // Keep traces and uncertainty ellipses inside the room (plus a small margin).
     p.save();
     p.setClipRect(QRectF(tf.toPx(0, m_vSize), tf.toPx(m_room->sizeX, 0)).adjusted(-8, -8, 8, 8));
@@ -54,6 +53,7 @@ void PlaneView::paintEvent(QPaintEvent *) {
         if (m_enabled->contains(m)) drawMethod(p, tf, m);
     p.restore();
     drawTruth(p, tf);
+    drawAnchors(p, tf);   // last, so traces and ellipses never hide them
     p.setPen(style::kText);
     p.setFont(font());
     p.drawText(QPointF(10, 18), m_title);
@@ -89,23 +89,91 @@ void PlaneView::drawRoom(QPainter &p, const ViewTransform &tf) const {
 }
 
 void PlaneView::drawAnchors(QPainter &p, const ViewTransform &tf) const {
+    // Anchors can sit anywhere in the room (corners, walls, mid-room, close
+    // together), so labels are placed by search, not by assuming corners.
     const double now = hostNowSeconds();
-    for (const Anchor &a : m_room->anchors) {
-        const QPointF c = tf.toPx(a.x, m_plane == Plane::XY ? a.y : a.z);
-        // Anchor marker colored by its link to the mobile (grey = unknown).
-        const QColor color = style::stationLinkColor(m_model->stationLink(a.id, now));
-        const QPolygonF tri({c + QPointF(0, -8), c + QPointF(-7, 5), c + QPointF(7, 5)});
-        p.setPen(pen(Qt::white));
-        p.setBrush(color);
-        p.drawPolygon(tri);
-        const QString text = (m_plane == Plane::XY)
-            ? QString("A%1 z=%2").arg(a.id).arg(a.z, 0, 'f', 1)
-            : QString("A%1 y=%2").arg(a.id).arg(a.y, 0, 'f', 1);
-        p.setPen(color);
-        const double lx = c.x() < width() - 70 ? c.x() + 9 : c.x() - 70;   // stay inside
-        const double ly = c.y() > 24 ? c.y() - 6 : c.y() + 18;
-        p.drawText(QPointF(lx, ly), text);
+    const QFont base = font();
+    QFont idFont = base;
+    idFont.setBold(true);
+    idFont.setPointSizeF(base.pointSizeF() * 0.85);
+    QFont labelFont = base;
+    labelFont.setPointSizeF(base.pointSizeF() * 0.85);
+    const QFontMetricsF fm(labelFont);
+    const QRectF bounds = QRectF(rect()).adjusted(2, 2, -2, -2);
+    constexpr double kR = 11;     // marker radius (px)
+    constexpr double kGap = 3;    // marker-to-label gap (px)
+
+    struct Mark { const Anchor *a; QPointF c; QColor color; };
+    QList<Mark> marks;
+    for (const Anchor &a : m_room->anchors)
+        marks << Mark{&a, tf.toPx(a.x, m_plane == Plane::XY ? a.y : a.z),
+                      style::stationLinkColor(m_model->stationLink(a.id, now))};
+
+    // 1) Markers, colored by link to the mobile (grey = unknown), id inside.
+    for (const Mark &m : marks) {
+        p.setPen(pen(Qt::white, 2));
+        p.setBrush(m.color);
+        p.drawEllipse(m.c, kR, kR);
+        p.setFont(idFont);
+        p.setPen(Qt::white);
+        p.drawText(QRectF(m.c.x() - kR, m.c.y() - kR, 2 * kR, 2 * kR), Qt::AlignCenter,
+                   QString::number(m.a->id));
     }
+
+    // 2) Labels with the full 3D position. Every marker is an obstacle, and so
+    //    is every label already placed; each label tries the spots around its
+    //    own marker (room-interior side first) and takes the least-blocked one.
+    QList<QRectF> obstacles;
+    for (const Mark &m : marks) obstacles << QRectF(m.c - QPointF(kR, kR), QSizeF(2 * kR, 2 * kR));
+    auto overlap = [](const QRectF &a, const QRectF &b) {
+        const QRectF i = a.intersected(b);
+        return i.isEmpty() ? 0.0 : i.width() * i.height();
+    };
+
+    for (const Mark &m : marks) {
+        const Anchor &a = *m.a;
+        const QString text = QString("A%1 (%2, %3, %4)")
+                                 .arg(a.id)
+                                 .arg(a.x, 0, 'f', 1)
+                                 .arg(a.y, 0, 'f', 1)
+                                 .arg(a.z, 0, 'f', 1);
+        const QSizeF sz(fm.horizontalAdvance(text) + 8, fm.height() + 4);
+        const double w = sz.width(), h = sz.height(), x = m.c.x(), y = m.c.y();
+        const double rightX = x + kR + kGap, leftX = x - kR - kGap - w;
+        const double upY = y - kR - h + 4, downY = y + kR - 4;   // diagonal, hugging the marker
+        // Prefer the side facing the room's center, then the others.
+        const QPointF center = tf.toPx(m_room->sizeX / 2, m_vSize / 2);
+        const bool inRight = center.x() >= x, inUp = center.y() <= y;
+        const double hx[2] = {inRight ? rightX : leftX, inRight ? leftX : rightX};
+        const double vy[2] = {inUp ? upY : downY, inUp ? downY : upY};
+        QList<QRectF> spots = {
+            {QPointF(hx[0], vy[0]), sz}, {QPointF(hx[0], vy[1]), sz},
+            {QPointF(hx[1], vy[0]), sz}, {QPointF(hx[1], vy[1]), sz},
+            {QPointF(hx[0], y - h / 2), sz}, {QPointF(hx[1], y - h / 2), sz},
+            {QPointF(x - w / 2, y - kR - kGap - h), sz}, {QPointF(x - w / 2, y + kR + kGap), sz},
+        };
+        QRectF best;
+        double bestCost = -1;
+        for (const QRectF &s : spots) {
+            double cost = 0;
+            if (!bounds.contains(s)) cost += 1e6 - overlap(s, bounds);   // off-screen is worst
+            for (const QRectF &o : obstacles) cost += overlap(s, o);
+            if (bestCost < 0 || cost < bestCost) { best = s; bestCost = cost; }
+            if (cost == 0) break;
+        }
+        // If every spot was partly off-screen, pull the best one back inside.
+        best.moveLeft(qBound(bounds.left(), best.left(), bounds.right() - w));
+        best.moveTop(qBound(bounds.top(), best.top(), bounds.bottom() - h));
+        obstacles << best;
+
+        p.setPen(pen(style::withAlpha(m.color, 200)));
+        p.setBrush(style::withAlpha(Qt::white, 225));
+        p.drawRoundedRect(best, 4, 4);
+        p.setFont(labelFont);
+        p.setPen(m.color.darker(130));
+        p.drawText(best, Qt::AlignCenter, text);
+    }
+    p.setFont(base);
     p.setBrush(Qt::NoBrush);
 }
 

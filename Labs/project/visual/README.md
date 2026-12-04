@@ -7,7 +7,8 @@ and `POS,...` lines (engineering prompt, section 5.3).
 - **Top view (x-y)** and **side view (x-z)**, drawn to scale from
   `config/anchors.json`. Each shows:
   - the room with a 1 m grid;
-  - the anchors, greyed out when they have had no good range for 2 s;
+  - the anchors, drawn on top of everything as numbered markers labeled with
+    their full position `A0 (x, y, z)` from the config, colored by link status;
   - a fading trace per method (FTM 3D / FTM fixed-z / RSSI), and the current
     position with its 1-sigma uncertainty ellipse.
 - **z over time** strip chart, because z is the noisiest axis.
@@ -15,7 +16,7 @@ and `POS,...` lines (engineering prompt, section 5.3).
   - method toggles;
   - live x / y / z ± sigma, residual and flags;
   - the update rate;
-  - a per-anchor table: distance, RSSI, status and age.
+  - a per-anchor table: configured position (x, y, z), distance, RSSI, status and age.
 - **Connections panel**:
   - **Mobile** (the board on the serial port): *not connected* (red),
     *port open, but no data* or *receiving text, but no RNG/POS lines*

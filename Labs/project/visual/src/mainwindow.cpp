@@ -33,6 +33,7 @@ namespace {
 
 constexpr int kFrameMs = 33;          // ~30 fps redraw
 constexpr int kTableEvery = 6;        // anchor table at ~5 Hz
+constexpr int kStatusCol = 4;         // anchor table: link status
 constexpr int kConsoleLines = 3000;
 
 QString fmt(const std::optional<double> &v, int digits = 2) {
@@ -136,11 +137,13 @@ QWidget *MainWindow::buildSidePanel() {
     m_info = new QLabel;
     lay->addWidget(m_info);
 
-    m_table = new QTableWidget(0, 5);
-    m_table->setHorizontalHeaderLabels({"Anchor", "Dist (m)", "RSSI", "Status", "Age (s)"});
+    m_table = new QTableWidget(0, 6);
+    m_table->setHorizontalHeaderLabels(
+        {"Anchor", "x, y, z (m)", "Dist (m)", "RSSI", "Status", "Age (s)"});
     m_table->verticalHeader()->setVisible(false);
     m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    m_table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    m_table->horizontalHeader()->setStretchLastSection(true);
     m_table->verticalHeader()->setDefaultSectionSize(22);
     m_table->setMinimumHeight(32 + 24 * 5);   // header + 5 anchors visible
     lay->addWidget(m_table, 1);
@@ -432,22 +435,28 @@ void MainWindow::updateTable() {
     m_table->setRowCount(int(ids.size()));
     for (int row = 0; row < ids.size(); ++row) {
         const int id = ids[row];
+        const Anchor *a = m_room.anchor(id);
+        const QString pos = a ? QString("%1, %2, %3")
+                                    .arg(a->x, 0, 'f', 1)
+                                    .arg(a->y, 0, 'f', 1)
+                                    .arg(a->z, 0, 'f', 1)
+                              : QString("not in config");
         QStringList cells;
         if (const auto it = ranges.constFind(id); it == ranges.cend()) {
-            cells = {QString("A%1").arg(id), "-", "-", "no data", "-"};
+            cells = {QString("A%1").arg(id), pos, "-", "-", "no data", "-"};
         } else {
             const RangeRecord &r = it->record;
-            cells = {QString("A%1").arg(id),
+            cells = {QString("A%1").arg(id), pos,
                      r.distCm ? QString::number(*r.distCm / 100, 'f', 2) : QString("-"),
                      r.rssi ? QString::number(*r.rssi) : QString("-"), r.status,
                      QString::number(now - it->hostTime, 'f', 1)};
         }
         const StationLink link = m_model.stationLink(id, now);
-        const QString rawStatus = cells[3];          // last FTM status from the mobile
-        if (link != StationLink::Unknown) cells[3] = style::stationLinkText(link);
+        const QString rawStatus = cells[kStatusCol];   // last FTM status from the mobile
+        if (link != StationLink::Unknown) cells[kStatusCol] = style::stationLinkText(link);
         for (int col = 0; col < cells.size(); ++col) {
             auto *item = new QTableWidgetItem(cells[col]);
-            if (col == 3) {
+            if (col == kStatusCol) {
                 item->setForeground(style::stationLinkColor(link));
                 item->setToolTip(QString("last FTM status: %1").arg(rawStatus));
             }
