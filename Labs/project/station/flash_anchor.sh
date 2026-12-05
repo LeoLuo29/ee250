@@ -23,7 +23,16 @@ if [[ ! -f "$ANCHOR_DEFAULTS" ]]; then
     echo "No $ANCHOR_DEFAULTS. Create it (copy anchor0.defaults, change the ID)." >&2
     exit 1
 fi
-if ! command -v idf.py >/dev/null 2>&1; then
+# idf.py is on PATH with the classic export.sh, but the EIM installer's
+# activate script defines it as a shell function/alias, which a script can't
+# see. Then run it directly from the exported IDF_PATH / IDF_PYTHON_ENV_PATH.
+if command -v idf.py >/dev/null 2>&1 && [[ "$(type -t idf.py)" == "file" ]]; then
+    IDF=(idf.py)
+elif [[ -n "${IDF_PATH:-}" && -f "$IDF_PATH/tools/idf.py" ]]; then
+    PY="${IDF_PYTHON_ENV_PATH:+$IDF_PYTHON_ENV_PATH/bin/python}"
+    [[ -x "$PY" ]] || PY="$(command -v python3)"
+    IDF=("$PY" "$IDF_PATH/tools/idf.py")
+else
     echo "idf.py not found. Activate ESP-IDF in this terminal first." >&2
     exit 1
 fi
@@ -38,7 +47,7 @@ if [[ -f "$BUILD/sdkconfig" ]] &&
     rm -f "$BUILD/sdkconfig"
 fi
 
-idf.py -C "$DIR" -B "$BUILD" \
+"${IDF[@]}" -C "$DIR" -B "$BUILD" \
     -D IDF_TARGET=esp32s3 \
     -D SDKCONFIG="$BUILD/sdkconfig" \
     -D SDKCONFIG_DEFAULTS="$DIR/sdkconfig.defaults;$ANCHOR_DEFAULTS" \
