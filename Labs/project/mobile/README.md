@@ -16,10 +16,11 @@ scan channel 6 for "IPS_ANCHOR_<id>"  ->  look up (x, y, z) by id in config/anch
         |
 ranging task (FreeRTOS)       one FTM session per anchor, round robin, never two at once
         |  queue (range_msg_t)
-position task (FreeRTOS)      prints RNG line
-                              -> median of last 5 -> EMA            (ips_filter.c)
+position task (FreeRTOS)      prints RNG line, then after EVERY range (ips_pipeline.c):
+                              -> median of last 3 -> EMA, per anchor      (ips_filter.c)
                               -> calibration d = a * d_meas + b_m
-                              -> after each round: solve + DOP     (ips_solver.c)
+                              -> solve + DOP, dropping a blocked anchor   (ips_solver.c)
+                              -> alpha-beta tracker on the position       (ips_filter.c)
                               -> prints POS lines (ftm3d, fixedz, rssi)
 ```
 
@@ -33,7 +34,38 @@ position task (FreeRTOS)      prints RNG line
 - **DOP** (dilution of precision): from the anchor geometry at the solution,
   predicts the 1-sigma error on each axis (`sx, sy, sz`).
 
+- **Blocked-anchor (NLOS, non-line-of-sight) rejection**: a blocked path reads
+  too long and pulls the fit off. When the RMS residual is above 0.5 m and
+  there's a spare anchor, the solver re-solves without each anchor in turn and
+  keeps the best fit (flag `NLOS_DROPPED`). Needs 4+ anchors for fixedz, 5+
+  for ftm3d, which is why 6 anchors help.
+- **Alpha-beta tracker**: smooths the solved position per axis while
+  estimating velocity, so it doesn't trail behind a walking mobile the way a
+  plain average does. `sx, sy, sz`, the residual and `n` come from the raw
+  solve; x, y, z are the tracked position.
+
 Only the position task prints, so RNG/POS lines never get mixed together.
+
+## Latency (changed 2026-12-04)
+
+The first hardware test ran at 1.0 Hz with several seconds of lag. The
+screenshot's driver log showed why: with 16 frames the responder splits each
+session into 2 bursts of 8, 100 ms apart (~210 ms per anchor), the position
+was solved once per round of all anchors, and a failing anchor could hold a
+round for the 2 s timeout. Changes: 8 frames (one burst), 500 ms timeout,
+drop a failing anchor after 3 tries, solve after every range, median 3,
+EMA 70 %, stale after 1.5 s, blocked-anchor rejection, alpha-beta tracker.
+
+`python3 -m tools.sim_walk --compare` simulates both (5 anchors, 0.4 m noise,
+15 % reflections, 5 % failures):
+
+| | updates | horizontal error (median / p90) | lag |
+|---|---|---|---|
+| before | 0.8 Hz | 1.00 m / 1.61 m | 3.3 s |
+| now | 12.6 Hz | 0.42 m / 0.74 m | 0.85 s |
+
+A sweep of the filter gains changed these by only ~2 cm and ~0.1 s, so the
+gains in the table come from the structural changes, not tuning.
 
 ## Files
 
@@ -41,11 +73,13 @@ Only the position task prints, so RNG/POS lines never get mixed together.
 |---|---|
 | `main/mobile_main.c` | WiFi, scan, ranging task, position task, output |
 | `main/ips_solver.c/.h` | Solver + DOP. Pure C, also builds on a PC |
-| `main/ips_filter.c/.h` | Median + EMA per anchor. Pure C |
+| `main/ips_filter.c/.h` | Median + EMA per anchor, alpha-beta tracker. Pure C |
+| `main/ips_pipeline.c/.h` | Filters → calibration → robust solve → tracker. Pure C |
 | `main/ips_anchor_cfg.h` | Type of one entry in the generated anchor table |
 | `main/CMakeLists.txt` | Also runs `tools/gen_config.py` (see below) |
 | `main/Kconfig.projbuild` | Settings under menuconfig → "IPS mobile" |
 | `test/solver_host.c` | Runs the C solver on a PC for the cross-check test |
+| `test/pipeline_host.c` | Runs the whole C pipeline on a PC for the cross-check test |
 
 ## Anchor coordinates: `config/anchors.json` only
 
@@ -70,7 +104,7 @@ idf.py -p <port> flash monitor   # or close monitor and use the visualizer
 ## Expected output
 
 ```
-I (...) ips_mobile: mobile up: 5 anchors configured, room 5.00 x 4.00 x 2.70 m, channel 6, 16 FTM frames
+I (...) ips_mobile: mobile up: 5 anchors configured, room 5.00 x 4.00 x 2.70 m, channel 6, 8 FTM frames
 I (...) ips_mobile: anchor 0 found: 7c:df:a1:.., rssi -48 dBm, channel 6
 ...
 RNG,1573,0,347,23000,-49,14,ok
@@ -85,50 +119,79 @@ POS,1841,rssi,...
 RNG status values: `ok`, `noresp`, `timeout`, `novalid`, `rejected`,
 `unsupported`, `fail`, `range_bad` (distance above the limit),
 `start_fail`, `stale_report`. POS flags: `BAD_GEOMETRY`, `Z_CLAMPED`,
-`XY_CLAMPED`, `FEW_ANCHORS`. An empty field means unknown.
+`XY_CLAMPED`, `FEW_ANCHORS`, `NLOS_DROPPED`. An empty field means unknown.
+The mobile prints one set of POS lines after every range.
 
 ## Settings (menuconfig → "IPS mobile")
 
 | Setting | Default | Notes |
 |---|---|---|
 | Anchor SSID prefix / channel / country | `IPS_ANCHOR_` / 6 / US | Must match the station firmware |
-| FTM frames per session | 16 | Try 16 / 32 / 64 in M1 (accuracy vs. update rate) |
+| FTM frames per session | 8 | One burst (~70 ms). 16 = 2 bursts, ~210 ms |
 | FTM burst period | 0 (no preference) | |
-| FTM session timeout | 2000 ms | |
+| FTM session timeout | 500 ms | |
 | Reject distances above | 3000 cm | Logged as `range_bad` |
-| Drop anchor after N failures in a row | 8 | Re-found at the next scan |
+| Drop anchor after N failures in a row | 3 | Re-found at the next scan |
 | Re-scan period while anchors are missing | 10 s | |
-| EMA weight | 40 % | Higher = follows faster, noisier |
-| Stale after | 3000 ms | Older anchors are left out of the solve |
+| WiFi driver FTM log lines | off | Turn on to debug FTM timing |
+| Update after every range | on | Off = once per round |
+| Median window | 3 | |
+| EMA weight | 70 % | Higher = follows faster, noisier |
+| Stale after | 1500 ms | Older anchors are left out of the solve |
+| Blocked anchors to drop / residual threshold | 1 / 50 cm | 0 = off |
+| Tracker on / alpha / beta | on / 35 % / 5 % | Higher alpha = less smoothing |
+| Tracker speed limit / restart gap | 250 cm/s / 2000 ms | |
 | sigma_r (FTM) / RSSI sigma | 100 cm / 300 cm | **Replace with calibration results** |
-| Assumed height (fixedz) | 75 cm | |
+| Assumed height (fixedz) | 75 cm | **Set to the height you hold the mobile at** |
 | Gauss-Newton iterations | 10 | |
 | Max condition number | 10000 | Trips only when the anchors are within ~7 cm of the same height |
 | Methods | fixedz, rssi on | |
 | Output | CSV + human-readable | |
+
+## Calibration (`tools/calib.py`)
+
+ESP32 FTM distances are off by a roughly constant amount per board (often
+0.5 to 3 m). Calibration measures it once and removes it from every range.
+
+1. Measure the anchor positions into `config/anchors.json` and flash.
+2. Put the mobile at 3 spots at clearly different distances from the anchors
+   (near a corner, the middle, the far side). Measure each spot's (x, y, z).
+   At each, log ~30 s (visualizer "Start logging", or `idf.py monitor | tee`).
+3. Run, then rebuild and reflash the mobile:
+
+```bash
+python3 -m tools.calib @1,1,0.75=eval/logs/p1.csv @4,3,1.5=eval/logs/p2.csv \
+                       @2.5,3.5,0.3=eval/logs/p3.csv --write
+```
+
+It prints each anchor's raw error and fit, and the `sigma_r` to put in
+menuconfig (`IPS_SIGMA_R_CM`). Without `--write` it only prints. For a
+single anchor with a tape measure instead: `0:1=a0_1m.csv 0:2=a0_2m.csv ...`.
 
 ## Testing without hardware
 
 From `project/`:
 
 ```bash
-python3 -m unittest discover -s tests -t . -v   # 17 tests, incl. C-vs-Python solver check
+python3 -m unittest discover -s tests -t . -v   # 29 tests, incl. C-vs-Python checks
 python3 -m tools.sim_walk                       # writes eval/sample/synthetic_walk.csv
+python3 -m tools.sim_walk --compare             # old vs. new settings: error, rate, lag
 visual/build/ips_visual --replay eval/sample/synthetic_walk.csv
 ```
 
-The cross-check compiles `ips_solver.c` for the PC and compares it with
-`tools/ips_ref.py` on 500 random cases (coplanar anchors, points outside the
-room, 3 to 8 anchors). They agree to about 1e-10 m with identical flags.
+Two cross-checks compile the firmware's C code for the PC and compare it
+with `tools/ips_ref.py`: the solver on 500 random cases (coplanar anchors,
+points outside the room, blocked anchors, 3 to 8 anchors), and the whole
+pipeline (filters, robust solve, tracker) on simulated walks, value by value
+with identical flags.
 
 `tools/ips_ref.py` also re-solves any logged session from its RNG lines
 (`replay_log`), so filter settings can be tried offline without reflashing.
 
-## Not verified on hardware yet (milestone M1)
+## Not verified on hardware yet
 
-- **Session timing.** How long one FTM session takes with an unassociated
-  initiator and burst period 0. That sets the update rate (the simulation
-  assumes ~70 ms per anchor, about 3 Hz with 5 anchors).
+- **8-frame session time.** The ~70 ms comes from the 16-frame driver log
+  (32 ms per burst + overhead); confirm with "WiFi driver FTM log lines" on.
 - **Raw FTM offset.** ESP32 FTM distances often carry a constant offset of a
   meter or more. Calibration (`cal.a`, `cal.b_m` in anchors.json) removes it,
   but it has to be measured first.

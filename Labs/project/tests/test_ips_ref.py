@@ -10,6 +10,7 @@ Written with AI assistance (Claude); reviewed and tested by the team.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import shutil
 import subprocess
@@ -21,9 +22,9 @@ import numpy as np
 
 from tools import gen_config
 from tools.ips_config import ConfigError, load_config, parse_config
-from tools.ips_ref import (FLAG_BAD_GEOMETRY, FLAG_FEW_ANCHORS, FLAG_XY_CLAMPED,
-                           FLAG_Z_CLAMPED, MedianEma, Params, Pipeline, solve_3d,
-                           solve_fixedz)
+from tools.ips_ref import (FLAG_BAD_GEOMETRY, FLAG_FEW_ANCHORS, FLAG_NLOS_DROPPED,
+                           FLAG_XY_CLAMPED, FLAG_Z_CLAMPED, AlphaBeta, MedianEma, Params,
+                           Pipeline, solve_3d, solve_fixedz, solve_robust)
 from tools.ips_serial import RangeRecord, format_record, parse_line
 
 PROJECT = Path(__file__).resolve().parent.parent
@@ -202,10 +203,13 @@ class CMatchesPythonTest(unittest.TestCase):
                 anchors[:, 2] = 1.2                                       # coplanar
             p = rng.uniform([-0.5, -0.5, -0.5], ROOM + 0.5)              # some outside
             d = np.abs(ranges(p, anchors) + rng.normal(0, 0.4, n))
-            method = "3d" if k % 3 else "fz"
+            if k % 4 == 1:                                             # one blocked path
+                d[int(rng.integers(0, n))] += rng.uniform(0.5, 2.5)
+            method = ["3d", "fz", "3dr", "fzr"][k % 4]
             sigma, z, max_iter, cond = 1.0, 0.75, int(rng.integers(0, 12)), 10000.0
-            cases.append((method, anchors, d, sigma, z, max_iter, cond))
-            vals = [method, n, sigma, z, *ROOM, max_iter, cond]
+            max_drop, resid = int(rng.integers(0, 3)), float(rng.uniform(0.05, 0.6))
+            cases.append((method, anchors, d, sigma, z, max_iter, cond, max_drop, resid))
+            vals = [method, n, sigma, z, *ROOM, max_iter, cond, max_drop, resid]
             for a, di in zip(anchors, d):
                 vals += [*a, di]
             # repr(float(v)) round-trips exactly (NumPy 2's own repr is "np.float64(..)").
@@ -216,18 +220,160 @@ class CMatchesPythonTest(unittest.TestCase):
                              capture_output=True, text=True, check=True).stdout.splitlines()
         self.assertEqual(len(out), len(cases))
 
-        for (method, anchors, d, sigma, z, max_iter, cond), line in zip(cases, out):
+        dropped = 0
+        for (method, anchors, d, sigma, z, max_iter, cond, max_drop, resid), line in zip(cases, out):
             fields = line.split()
             c_vals = np.array([float(v) for v in fields[:7]])
             c_flags = set() if fields[7] == "-" else set(fields[7].split("|"))
-            solve = solve_3d if method == "3d" else solve_fixedz
-            py = solve(ROOM, anchors, d, sigma, z, max_iter, cond)
+            if method.endswith("r"):
+                py = solve_robust(method.startswith("3"), ROOM, anchors, d, sigma, z,
+                                  max_iter, cond, max_drop, resid)
+                dropped += FLAG_NLOS_DROPPED in py.flags
+            else:
+                solve = solve_3d if method == "3d" else solve_fixedz
+                py = solve(ROOM, anchors, d, sigma, z, max_iter, cond)
             py_vals = np.concatenate([py.p, py.s, [py.residual_m]])
             with self.subTest(case=line[:60]):
                 self.assertEqual(c_flags, py.flags)
                 np.testing.assert_array_equal(np.isnan(c_vals), np.isnan(py_vals))
                 ok = ~np.isnan(py_vals)
                 np.testing.assert_allclose(c_vals[ok], py_vals[ok], atol=1e-3, rtol=0)
+        self.assertGreater(dropped, 20)   # the robust path really was exercised
+
+
+@unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+class CPipelineMatchesPythonTest(unittest.TestCase):
+    """The firmware's whole position pipeline (ips_pipeline.c: filters, robust
+    solve, tracker) must give the same POS values as ips_ref.Pipeline."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.exe = Path(cls.tmp.name) / "pipeline_host"
+        main = PROJECT / "mobile" / "main"
+        subprocess.run(["cc", "-O2", "-std=c99", "-Wall", "-Wextra", "-Werror", f"-I{main}",
+                        str(PROJECT / "mobile" / "test" / "pipeline_host.c"),
+                        *(str(main / f) for f in ("ips_pipeline.c", "ips_solver.c",
+                                                  "ips_filter.c")),
+                        "-lm", "-o", str(cls.exe)], check=True)
+        cls.cfg = load_config(PROJECT / "config" / "anchors.json")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def run_both(self, params: Params, seed: int):
+        from tools.sim_walk import simulate
+        lines, _ = simulate(self.cfg, params, seconds=20, seed=seed, sigma_m=0.6,
+                            nlos_prob=0.2, fail_prob=0.08, frames=8)
+        recs = [r for r in map(parse_line, lines) if r is not None]
+        py = [r for r in recs if not isinstance(r, RangeRecord)]
+
+        p = params
+        f = lambda v: repr(float(v))  # noqa: E731
+        inp = [" ".join(["CFG", str(p.median_len), f(p.ema_alpha), str(p.stale_ms),
+                         f(p.sigma_r_m), f(p.rssi_sigma_m), f(p.z_assumed_m), str(p.max_iter),
+                         f(p.cond_max), str(p.nlos_max_drop), f(p.nlos_resid_m),
+                         str(int(p.track)), f(p.track_alpha), f(p.track_beta),
+                         f(p.track_max_speed), str(p.track_reset_ms),
+                         str(int("fixedz" in p.methods)), str(int("rssi" in p.methods)),
+                         *(f(v) for v in self.cfg.size)]),
+               f"A {len(self.cfg.anchors)}"]
+        inp += [" ".join([str(a.id), *(f(v) for v in (a.x, a.y, a.z, a.cal_a, a.cal_b_m,
+                                                      a.rssi_p0_dbm, a.rssi_n))])
+                for a in self.cfg.anchors]
+        index = {a.id: i for i, a in enumerate(self.cfg.anchors)}
+        for r in recs:
+            if isinstance(r, RangeRecord):
+                if r.ok:   # the firmware only feeds ok ranges into the pipeline
+                    inp.append(f"R {r.t_ms} {index[r.anchor]} {f(r.dist_cm / 100.0)} "
+                               f"{int(r.rssi is not None)} {r.rssi if r.rssi is not None else 0}")
+            elif r.method == "ftm3d":
+                inp.append(f"S {r.t_ms}")
+        out = subprocess.run([str(self.exe)], input="\n".join(inp) + "\n",
+                             capture_output=True, text=True, check=True).stdout.splitlines()
+        return py, out
+
+    def check(self, params: Params, seed: int):
+        py, out = self.run_both(params, seed)
+        self.assertEqual(len(out), len(py))
+        nan = float("nan")
+        for rec, line in zip(py, out):
+            fields = line.split()
+            self.assertEqual(fields[0], rec.method)
+            c_vals = np.array([float(v) for v in fields[1:8]])
+            py_vals = np.array([nan if v is None else v for v in
+                                (rec.x, rec.y, rec.z, rec.sx, rec.sy, rec.sz, rec.residual_m)])
+            np.testing.assert_array_equal(np.isnan(c_vals), np.isnan(py_vals))
+            ok = ~np.isnan(py_vals)
+            # POS values are printed to 1 mm, so allow rounding plus 1 mm.
+            np.testing.assert_allclose(c_vals[ok], py_vals[ok], atol=2e-3, rtol=0)
+            self.assertEqual(int(fields[8]), rec.n_anchors)
+            self.assertEqual(set() if fields[9] == "-" else set(fields[9].split("|")),
+                             set(rec.flags))
+        return py
+
+    def test_default_settings(self):
+        for seed in (1, 2):
+            py = self.check(Params(), seed)
+            self.assertTrue(any("NLOS_DROPPED" in r.flags for r in py))
+
+    def test_old_settings(self):
+        from tools.ips_ref import PARAMS_BEFORE
+        self.check(PARAMS_BEFORE, 3)
+
+
+class LatencyFeatureTest(unittest.TestCase):
+    def test_tracker_catches_up_with_steady_motion(self):
+        # Fixes moving at 1 m/s along x: the alpha-beta tracker learns the
+        # speed and ends up with (almost) no lag, unlike a plain EMA.
+        tr = AlphaBeta(alpha=0.35, beta=0.05, max_speed=2.5, reset_after_ms=2000)
+        room = [5.0, 4.0, 2.7]
+        ema = None
+        for t in range(0, 4000, 100):
+            x = 0.5 + t / 1000.0
+            out = tr.update([x, 2.0], 2, t, room)
+            ema = x if ema is None else 0.35 * x + 0.65 * ema
+        self.assertLess(abs(out[0] - x), 0.03)
+        self.assertGreater(abs(ema - x), 0.15)
+        self.assertAlmostEqual(tr.v[0], 1.0, delta=0.05)
+
+    def test_tracker_restarts_after_gap(self):
+        tr = AlphaBeta(0.35, 0.05, 2.5, 2000)
+        tr.update([1.0, 1.0], 2, 0, [5, 4, 3])
+        self.assertEqual(tr.update([4.0, 3.0], 2, 5000, [5, 4, 3]), [4.0, 3.0])
+
+    def test_blocked_anchor_is_dropped(self):
+        a = np.vstack([ANCHORS, [[2.5, 4.0, 1.3]]])            # 6 anchors
+        p = np.array([2.0, 1.5, 0.75])
+        d = ranges(p, a)
+        d[2] += 1.5                                             # anchor 2 blocked
+        plain = solve_fixedz(ROOM, a, d, 1.0, 0.75)
+        robust = solve_robust(False, ROOM, a, d, 1.0, 0.75, max_drop=1, resid_max_m=0.3)
+        self.assertIn(FLAG_NLOS_DROPPED, robust.flags)
+        self.assertEqual(robust.n, 5)
+        self.assertLess(np.linalg.norm(robust.p[:2] - p[:2]), 0.01)
+        self.assertGreater(np.linalg.norm(plain.p[:2] - p[:2]), 0.1)
+
+    def test_good_fit_keeps_every_anchor(self):
+        d = ranges([2.0, 1.5, 0.75])
+        fix = solve_robust(False, ROOM, ANCHORS, d, 1.0, 0.75, max_drop=1, resid_max_m=0.3)
+        self.assertNotIn(FLAG_NLOS_DROPPED, fix.flags)
+        self.assertEqual(fix.n, 5)
+
+    def test_new_settings_cut_lag_in_simulation(self):
+        from tools.ips_ref import PARAMS_BEFORE
+        from tools.sim_walk import score, simulate
+        cfg = load_config(PROJECT / "config" / "anchors.json")
+        room = np.array(cfg.size)
+        fixedz = dataclasses.replace(Params(), methods=("fixedz",))
+        before = dataclasses.replace(PARAMS_BEFORE, methods=("fixedz",))
+        _, new = simulate(cfg, fixedz, 30, 4, 0.5, 0.15, 0.05, frames=8, timeout_ms=500)
+        _, old = simulate(cfg, before, 30, 4, 0.5, 0.15, 0.05, frames=16, timeout_ms=2000)
+        s_new, s_old = score(new["fixedz"], room, False), score(old["fixedz"], room, False)
+        self.assertLess(s_new["lag_s"], s_old["lag_s"] / 2)
+        self.assertGreater(s_new["rate_hz"], 5 * s_old["rate_hz"])
+        self.assertLess(s_new["h_med"], s_old["h_med"])
 
 
 if __name__ == "__main__":

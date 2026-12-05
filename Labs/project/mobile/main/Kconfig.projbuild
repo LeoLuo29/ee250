@@ -35,10 +35,18 @@ menu "IPS mobile"
         config IPS_DROP_AFTER_FAILS
             int "Drop an anchor after this many failed sessions in a row"
             range 1 100
-            default 8
+            default 3
             help
-                A dropped anchor is looked for again at the next re-scan
-                (e.g. after it lost power and came back).
+                A dropped anchor stops costing session time and is looked for
+                again at the next re-scan (e.g. after it lost power).
+
+        config IPS_WIFI_DRIVER_LOGS
+            bool "Show the WiFi driver's per-session FTM log lines"
+            default n
+            help
+                The driver prints 3 lines per FTM session ("Starting FTM
+                session...", "Mode: ... Bursts: ..."). Useful for debugging
+                FTM timing, but at ~10 sessions/s they crowd the serial link.
 
     endmenu
 
@@ -46,10 +54,12 @@ menu "IPS mobile"
 
         choice IPS_FTM_FRAMES
             prompt "FTM frames per session"
-            default IPS_FTM_FRAMES_16
+            default IPS_FTM_FRAMES_8
             help
-                More frames average out more noise but take longer, which
-                lowers the update rate. Compare 16 / 32 / 64 in milestone M1.
+                With 16 frames the responder splits a session into 2 bursts
+                of 8, 100 ms apart (~210 ms per anchor, measured 2026-12-04).
+                8 frames is a single burst, roughly 3x faster per anchor, at
+                some cost in noise per reading (the filters average it out).
 
             config IPS_FTM_FRAMES_8
                 bool "8"
@@ -76,14 +86,17 @@ menu "IPS mobile"
             range 0 100
             default 0
             help
-                wifi_ftm_initiator_cfg_t.burst_period. 0 lets the responder
-                pick; per esp_wifi.h an unassociated initiator usually gets a
-                single ASAP burst anyway.
+                wifi_ftm_initiator_cfg_t.burst_period. Only matters when a
+                session needs more than one burst (more than 8 frames).
 
         config IPS_FTM_TIMEOUT_MS
             int "Give up on one FTM session after (ms)"
             range 100 20000
-            default 2000
+            default 500
+            help
+                A good 8-frame session takes well under 100 ms; one that
+                hasn't finished in 500 ms is blocked or gone, and waiting
+                longer stalls every other anchor.
 
         config IPS_FTM_MAX_RANGE_CM
             int "Reject FTM distances above (cm)"
@@ -98,18 +111,90 @@ menu "IPS mobile"
 
     menu "Filtering and solving"
 
-        config IPS_EMA_ALPHA_PCT
-            int "EMA weight of each new median (%)"
-            range 1 100
-            default 40
+        config IPS_SOLVE_EVERY_RANGE
+            bool "Update the position after every range (not once per round)"
+            default y
             help
-                Higher follows movement faster but is noisier. 100 = no
-                smoothing beyond the median of 5.
+                With N anchors this gives N times more position updates.
+                Off: solve once after every found anchor was tried.
+
+        config IPS_MEDIAN_LEN
+            int "Per-anchor median window (samples)"
+            range 1 7
+            default 3
+            help
+                3 still rejects a single wild reading, with about half the
+                lag of 5. 1 = no median.
+
+        config IPS_EMA_ALPHA_PCT
+            int "Per-anchor EMA weight of each new median (%)"
+            range 1 100
+            default 70
+            help
+                Higher follows movement faster but is noisier. The position
+                tracker below does most of the smoothing now.
 
         config IPS_STALE_MS
             int "Leave an anchor out of the solve if its last good range is older than (ms)"
             range 200 60000
-            default 3000
+            default 1500
+            help
+                Old ranges describe where the mobile WAS; keeping them too
+                long drags the position back.
+
+        config IPS_NLOS_MAX_DROP
+            int "Blocked anchors to drop per solve (0 = off)"
+            range 0 4
+            default 1
+            help
+                A blocked (non-line-of-sight) path reads too long and pulls
+                the position off. When the fit is poor and there are spare
+                anchors, re-solve without each anchor in turn and keep the
+                best fit (flag NLOS_DROPPED). Needs at least 4 anchors for
+                fixedz, 5 for ftm3d.
+
+        config IPS_NLOS_RESIDUAL_CM
+            int "Only try dropping anchors when the RMS residual is above (cm)"
+            range 1 1000
+            default 50
+
+        config IPS_TRACK_ENABLE
+            bool "Smooth the position with an alpha-beta tracker"
+            default y
+            help
+                Keeps a position and velocity estimate per axis: smooth
+                while walking without trailing behind like a plain average.
+
+        config IPS_TRACK_ALPHA_PCT
+            int "Tracker position gain alpha (%)"
+            depends on IPS_TRACK_ENABLE
+            range 1 100
+            default 35
+            help
+                Higher = follows each new fix more closely (less smoothing).
+
+        config IPS_TRACK_BETA_PCT
+            int "Tracker velocity gain beta (%)"
+            depends on IPS_TRACK_ENABLE
+            range 0 100
+            default 5
+            help
+                Higher = picks up speed changes faster, but noisier velocity.
+
+        config IPS_TRACK_MAX_SPEED_CMPS
+            int "Tracker speed limit (cm/s)"
+            depends on IPS_TRACK_ENABLE
+            range 10 2000
+            default 250
+            help
+                Walking is ~140 cm/s; the limit stops a burst of bad fixes
+                from flinging the estimate across the room.
+
+        config IPS_TRACK_RESET_MS
+            int "Tracker restarts after a gap of (ms)"
+            depends on IPS_TRACK_ENABLE
+            range 100 60000
+            default 2000
 
         config IPS_SIGMA_R_CM
             int "Typical FTM range error, sigma_r (cm)"
@@ -117,7 +202,7 @@ menu "IPS mobile"
             default 100
             help
                 Used to turn geometry (DOP) into predicted x/y/z errors.
-                Replace with the value measured in calibration (section 8).
+                Replace with the value tools/calib.py prints.
 
         config IPS_RSSI_SIGMA_CM
             int "Typical RSSI range error (cm)"
@@ -129,8 +214,9 @@ menu "IPS mobile"
             range 0 1000
             default 75
             help
-                E.g. table height. Also used for x/y when the anchor layout
-                can't resolve z (BAD_GEOMETRY).
+                The height you hold/carry the mobile at during the demo. A
+                wrong value skews every horizontal distance. Also used for
+                x/y when the anchor layout can't resolve z (BAD_GEOMETRY).
 
         config IPS_GN_MAX_ITER
             int "Gauss-Newton iterations (max)"

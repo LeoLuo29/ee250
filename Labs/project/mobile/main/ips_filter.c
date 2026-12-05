@@ -1,5 +1,6 @@
 /*
- * Per-anchor median + EMA filter: see ips_filter.h.
+ * Per-anchor median + EMA filter and alpha-beta position tracker: see
+ * ips_filter.h. Mirrored by tools/ips_ref.py (keep them in sync).
  *
  * Written with AI assistance (Claude); reviewed and tested by the team.
  */
@@ -12,10 +13,10 @@ void ips_filter_reset(ips_filter_t *f)
     memset(f, 0, sizeof(*f));
 }
 
-/* Median of the ring's contents (insertion sort on a copy: at most 5 items). */
+/* Median of the ring's contents (insertion sort on a copy: at most 7 items). */
 static double median(const ips_filter_t *f)
 {
-    double v[IPS_MEDIAN_LEN];
+    double v[IPS_MEDIAN_MAX];
     memcpy(v, f->win, sizeof(double) * (size_t)f->count);
     for (int i = 1; i < f->count; i++) {
         const double x = v[i];
@@ -27,15 +28,17 @@ static double median(const ips_filter_t *f)
     return (f->count % 2) ? v[mid] : 0.5 * (v[mid - 1] + v[mid]);
 }
 
-double ips_filter_add(ips_filter_t *f, double sample, int64_t t_ms,
+double ips_filter_add(ips_filter_t *f, double sample, int64_t t_ms, int len,
                       double alpha, int64_t reset_after_ms)
 {
+    if (len < 1) len = 1;
+    if (len > IPS_MEDIAN_MAX) len = IPS_MEDIAN_MAX;
     if (f->has_value && t_ms - f->last_ms > reset_after_ms) {
         ips_filter_reset(f);
     }
     f->win[f->head] = sample;
-    f->head = (f->head + 1) % IPS_MEDIAN_LEN;
-    if (f->count < IPS_MEDIAN_LEN) f->count++;
+    f->head = (f->head + 1) % len;
+    if (f->count < len) f->count++;
 
     const double med = median(f);
     f->ema = f->has_value ? alpha * med + (1.0 - alpha) * f->ema : med;
@@ -47,4 +50,52 @@ double ips_filter_add(ips_filter_t *f, double sample, int64_t t_ms,
 bool ips_filter_fresh(const ips_filter_t *f, int64_t now_ms, int64_t max_age_ms)
 {
     return f->has_value && now_ms - f->last_ms <= max_age_ms;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Alpha-beta position tracker                                               */
+/* ------------------------------------------------------------------------ */
+
+void ips_tracker_reset(ips_tracker_t *t)
+{
+    memset(t, 0, sizeof(*t));
+}
+
+static double clampd(double v, double lo, double hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+void ips_tracker_update(ips_tracker_t *t, const ips_tracker_cfg_t *cfg,
+                        const double meas[], int m, int64_t t_ms,
+                        const double room[3], double out[])
+{
+    const int64_t dt_ms = t_ms - t->last_ms;
+    if (!t->has_value || dt_ms > cfg->reset_after_ms || dt_ms < 0) {
+        /* First fix, or after a long gap: start from the measurement. */
+        for (int k = 0; k < 3; k++) t->v[k] = 0.0;
+        for (int k = 0; k < m; k++) {
+            t->x[k] = clampd(meas[k], 0.0, room[k]);
+            out[k] = t->x[k];
+        }
+        t->has_value = true;
+        t->last_ms = t_ms;
+        return;
+    }
+    const double dt = (double)dt_ms / 1000.0;
+    for (int k = 0; k < m; k++) {
+        if (dt_ms > 0) {
+            const double pred = t->x[k] + t->v[k] * dt;
+            const double r = meas[k] - pred;
+            t->x[k] = pred + cfg->alpha * r;
+            t->v[k] = clampd(t->v[k] + (cfg->beta / dt) * r,
+                             -cfg->max_speed_mps, cfg->max_speed_mps);
+        } else {
+            /* Same timestamp twice: no time to predict over, just blend. */
+            t->x[k] = t->x[k] + cfg->alpha * (meas[k] - t->x[k]);
+        }
+        t->x[k] = clampd(t->x[k], 0.0, room[k]);
+        out[k] = t->x[k];
+    }
+    t->last_ms = t_ms;
 }

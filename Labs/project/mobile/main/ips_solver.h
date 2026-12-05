@@ -34,6 +34,7 @@ enum {
     IPS_FLAG_Z_CLAMPED    = 1u << 1, /* solution wanted z outside the room */
     IPS_FLAG_XY_CLAMPED   = 1u << 2, /* solution wanted x or y outside the room */
     IPS_FLAG_FEW_ANCHORS  = 1u << 3, /* not enough fresh anchors to solve */
+    IPS_FLAG_NLOS_DROPPED = 1u << 4, /* an anchor that disagreed was left out */
 };
 
 /* Return codes. */
@@ -80,6 +81,20 @@ ips_status_t ips_solve_3d(const ips_solver_cfg_t *cfg, int n,
 ips_status_t ips_solve_fixedz(const ips_solver_cfg_t *cfg, int n,
                               const double a[][3], const double d[],
                               double sigma_r, double z_assumed, ips_fix_t *out);
+
+/*
+ * Same as ips_solve_3d (three_d true) or ips_solve_fixedz, but rejects
+ * blocked anchors (NLOS, non-line-of-sight). A blocked path reads too long,
+ * so it shows up as a large residual. While the RMS residual is above
+ * resid_max_m, there are spare anchors, and fewer than max_drop anchors were
+ * dropped: re-solve once without each anchor in turn, keep the fit with the
+ * smallest residual if it is better, and set IPS_FLAG_NLOS_DROPPED.
+ * out->n is the number of anchors actually used. max_drop = 0 disables this.
+ */
+ips_status_t ips_solve_robust(const ips_solver_cfg_t *cfg, int three_d, int n,
+                              const double a[][3], const double d[],
+                              double sigma_r, double z, int max_drop,
+                              double resid_max_m, ips_fix_t *out);
 
 /* Log-distance path loss: d = 1 m * 10^((p0 - rssi) / (10 n)). */
 double ips_rssi_to_dist(double rssi_dbm, double p0_dbm, double n_exp);

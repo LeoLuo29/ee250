@@ -321,6 +321,69 @@ ips_status_t ips_solve_3d(const ips_solver_cfg_t *cfg, int n,
     return IPS_OK;
 }
 
+static ips_status_t solve_one(const ips_solver_cfg_t *cfg, int three_d, int n,
+                              const double a[][3], const double d[],
+                              double sigma_r, double z, ips_fix_t *out)
+{
+    return three_d ? ips_solve_3d(cfg, n, a, d, sigma_r, z, out)
+                   : ips_solve_fixedz(cfg, n, a, d, sigma_r, z, out);
+}
+
+ips_status_t ips_solve_robust(const ips_solver_cfg_t *cfg, int three_d, int n,
+                              const double a[][3], const double d[],
+                              double sigma_r, double z, int max_drop,
+                              double resid_max_m, ips_fix_t *out)
+{
+    if (!cfg || !a || !d || !out || n < 0 || n > IPS_MAX_ANCHORS) return IPS_ERR_ARG;
+    ips_status_t st = solve_one(cfg, three_d, n, a, d, sigma_r, z, out);
+    const int min_n = three_d ? 4 : 3;
+
+    /* Working copy of the anchors still in use. */
+    double wa[IPS_MAX_ANCHORS][3], wd[IPS_MAX_ANCHORS];
+    int wn = n;
+    for (int i = 0; i < n; i++) {
+        memcpy(wa[i], a[i], sizeof(wa[i]));
+        wd[i] = d[i];
+    }
+
+    for (int drops = 0; drops < max_drop; drops++) {
+        if (st != IPS_OK || !(out->residual_m > resid_max_m) || wn - 1 < min_n) break;
+
+        /* Leave each anchor out in turn; keep the best (lowest residual) fit. */
+        ips_fix_t best;
+        int best_i = -1;
+        for (int skip = 0; skip < wn; skip++) {
+            double ta[IPS_MAX_ANCHORS][3], td[IPS_MAX_ANCHORS];
+            int tn = 0;
+            for (int i = 0; i < wn; i++) {
+                if (i == skip) continue;
+                memcpy(ta[tn], wa[i], sizeof(ta[tn]));
+                td[tn] = wd[i];
+                tn++;
+            }
+            ips_fix_t trial;
+            if (solve_one(cfg, three_d, tn, (const double (*)[3])ta, td, sigma_r, z,
+                          &trial) != IPS_OK || isnan(trial.residual_m)) {
+                continue;
+            }
+            if (best_i < 0 || trial.residual_m < best.residual_m) {
+                best = trial;
+                best_i = skip;
+            }
+        }
+        if (best_i < 0 || !(best.residual_m < out->residual_m)) break;
+
+        *out = best;
+        out->flags |= IPS_FLAG_NLOS_DROPPED;
+        for (int i = best_i; i < wn - 1; i++) {   /* remove it for the next pass */
+            memcpy(wa[i], wa[i + 1], sizeof(wa[i]));
+            wd[i] = wd[i + 1];
+        }
+        wn--;
+    }
+    return st;
+}
+
 double ips_rssi_to_dist(double rssi_dbm, double p0_dbm, double n_exp)
 {
     if (n_exp <= 0.0) return NAN;
@@ -334,6 +397,7 @@ void ips_flags_str(uint32_t flags, char *buf, size_t len)
         {IPS_FLAG_Z_CLAMPED, "Z_CLAMPED"},
         {IPS_FLAG_XY_CLAMPED, "XY_CLAMPED"},
         {IPS_FLAG_FEW_ANCHORS, "FEW_ANCHORS"},
+        {IPS_FLAG_NLOS_DROPPED, "NLOS_DROPPED"},
     };
     if (!buf || len == 0) return;
     buf[0] = '\0';

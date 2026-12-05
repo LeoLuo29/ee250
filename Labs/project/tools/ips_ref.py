@@ -1,10 +1,11 @@
 """NumPy reference implementation of the mobile's positioning pipeline
 (engineering prompt, section 6): per-anchor filtering, calibration, the
-ftm3d / fixedz / rssi solvers and the DOP uncertainty.
+ftm3d / fixedz / rssi solvers with blocked-anchor rejection, the DOP
+uncertainty, and the alpha-beta position tracker.
 
-It mirrors mobile/main/ips_solver.c and ips_filter.c step for step, so the
-same ranges give the same answer within 1 mm (checked by
-tests/test_ips_ref.py, which compiles the C solver for the PC). Uses:
+It mirrors mobile/main/ips_solver.c, ips_filter.c and ips_pipeline.c step
+for step, so the same ranges give the same answer within 1 mm (checked by
+tests/test_ips_ref.py, which compiles the C code for the PC). Uses:
 
   - re-running every method offline on logged RNG lines (replay_log),
   - generating synthetic data (sim_walk.py),
@@ -23,33 +24,49 @@ from typing import Iterable, Iterator
 
 import numpy as np
 
-from .ips_config import AnchorCfg, RoomCfg
+from .ips_config import RoomCfg
 from .ips_serial import PosRecord, RangeRecord, Record
 
 # Same values as ips_solver.h / ips_filter.h.
 GN_STEP_TOL_M = 1e-4
 EPS = 1e-9
-MEDIAN_LEN = 5
+MEDIAN_MAX = 7
 
 FLAG_BAD_GEOMETRY = "BAD_GEOMETRY"
 FLAG_Z_CLAMPED = "Z_CLAMPED"
 FLAG_XY_CLAMPED = "XY_CLAMPED"
 FLAG_FEW_ANCHORS = "FEW_ANCHORS"
-_FLAG_ORDER = (FLAG_BAD_GEOMETRY, FLAG_Z_CLAMPED, FLAG_XY_CLAMPED, FLAG_FEW_ANCHORS)
+FLAG_NLOS_DROPPED = "NLOS_DROPPED"
+_FLAG_ORDER = (FLAG_BAD_GEOMETRY, FLAG_Z_CLAMPED, FLAG_XY_CLAMPED, FLAG_FEW_ANCHORS,
+               FLAG_NLOS_DROPPED)
 
 
 @dataclass(frozen=True)
 class Params:
     """Mirror of the mobile's menuconfig "IPS mobile" settings (same defaults)."""
 
-    ema_alpha: float = 0.40          # CONFIG_IPS_EMA_ALPHA_PCT / 100
-    stale_ms: int = 3000             # CONFIG_IPS_STALE_MS
+    solve_every_range: bool = True   # CONFIG_IPS_SOLVE_EVERY_RANGE
+    median_len: int = 3              # CONFIG_IPS_MEDIAN_LEN
+    ema_alpha: float = 0.70          # CONFIG_IPS_EMA_ALPHA_PCT / 100
+    stale_ms: int = 1500             # CONFIG_IPS_STALE_MS
+    nlos_max_drop: int = 1           # CONFIG_IPS_NLOS_MAX_DROP
+    nlos_resid_m: float = 0.50       # CONFIG_IPS_NLOS_RESIDUAL_CM / 100
+    track: bool = True               # CONFIG_IPS_TRACK_ENABLE
+    track_alpha: float = 0.35        # CONFIG_IPS_TRACK_ALPHA_PCT / 100
+    track_beta: float = 0.05         # CONFIG_IPS_TRACK_BETA_PCT / 100
+    track_max_speed: float = 2.50    # CONFIG_IPS_TRACK_MAX_SPEED_CMPS / 100
+    track_reset_ms: int = 2000       # CONFIG_IPS_TRACK_RESET_MS
     sigma_r_m: float = 1.00          # CONFIG_IPS_SIGMA_R_CM / 100
     rssi_sigma_m: float = 3.00       # CONFIG_IPS_RSSI_SIGMA_CM / 100
     z_assumed_m: float = 0.75        # CONFIG_IPS_Z_ASSUMED_CM / 100
     max_iter: int = 10               # CONFIG_IPS_GN_MAX_ITER
     cond_max: float = 10000.0        # CONFIG_IPS_COND_MAX
     methods: tuple[str, ...] = ("ftm3d", "fixedz", "rssi")
+
+
+# The settings before the 2026-12-04 latency changes (for comparisons).
+PARAMS_BEFORE = Params(solve_every_range=False, median_len=5, ema_alpha=0.40,
+                       stale_ms=3000, nlos_max_drop=0, track=False)
 
 
 @dataclass
@@ -83,8 +100,8 @@ def _solve(a: np.ndarray, b: np.ndarray) -> np.ndarray | None:
     scale = np.abs(a).max()
     if scale <= 0.0:
         return None
-    # Partial-pivot LU (what gauss_solve does), via an explicit loop so the
-    # singularity test matches the C code exactly.
+    # Partial-pivot elimination (what gauss_solve does), as an explicit loop
+    # so the singularity test matches the C code exactly.
     m = a.shape[0]
     M = np.hstack([a.astype(float), b.reshape(-1, 1).astype(float)])
     for col in range(m):
@@ -166,7 +183,7 @@ def solve_fixedz(room: np.ndarray, anchors: np.ndarray, d: np.ndarray,
                  sigma_r: float, z_assumed: float, max_iter: int = 10,
                  cond_max: float = 10000.0) -> Fix:
     """x, y with the mobile assumed at height z_assumed (n >= 3)."""
-    anchors, d = np.asarray(anchors, float), np.asarray(d, float)
+    anchors, d = np.asarray(anchors, float).reshape(-1, 3), np.asarray(d, float)
     fix = Fix(n=len(d))
     if len(d) < 3:
         fix.flags.add(FLAG_FEW_ANCHORS)
@@ -190,7 +207,7 @@ def solve_3d(room: np.ndarray, anchors: np.ndarray, d: np.ndarray,
              sigma_r: float, z_fallback: float, max_iter: int = 10,
              cond_max: float = 10000.0) -> Fix:
     """Full 3D position (n >= 4). Coplanar anchors: x, y from fixedz, z = NaN."""
-    anchors, d = np.asarray(anchors, float), np.asarray(d, float)
+    anchors, d = np.asarray(anchors, float).reshape(-1, 3), np.asarray(d, float)
     room = np.asarray(room, float)
     fix = Fix(n=len(d))
     if len(d) < 4:
@@ -213,16 +230,55 @@ def solve_3d(room: np.ndarray, anchors: np.ndarray, d: np.ndarray,
     return fix
 
 
+def _solved(fix: Fix) -> bool:
+    """True where the C solver would have returned IPS_OK."""
+    if FLAG_FEW_ANCHORS in fix.flags:
+        return False
+    return not (FLAG_BAD_GEOMETRY in fix.flags and np.isnan(fix.p[0]))
+
+
+def solve_robust(three_d: bool, room: np.ndarray, anchors: np.ndarray, d: np.ndarray,
+                 sigma_r: float, z: float, max_iter: int = 10, cond_max: float = 10000.0,
+                 max_drop: int = 1, resid_max_m: float = 0.5) -> Fix:
+    """Like solve_3d / solve_fixedz, but drops blocked (NLOS) anchors: while the
+    RMS residual is above resid_max_m and there are spare anchors, re-solve
+    without each anchor in turn and keep the best fit (mirrors ips_solve_robust)."""
+    solve = solve_3d if three_d else solve_fixedz
+    wa = np.asarray(anchors, float).reshape(-1, 3)
+    wd = np.asarray(d, float)
+    fix = solve(room, wa, wd, sigma_r, z, max_iter, cond_max)
+    ok = _solved(fix)
+    min_n = 4 if three_d else 3
+    for _ in range(max_drop):
+        if not ok or not fix.residual_m > resid_max_m or len(wd) - 1 < min_n:
+            break
+        best, best_i = None, -1
+        for skip in range(len(wd)):
+            keep = np.arange(len(wd)) != skip
+            trial = solve(room, wa[keep], wd[keep], sigma_r, z, max_iter, cond_max)
+            if not _solved(trial) or math.isnan(trial.residual_m):
+                continue
+            if best is None or trial.residual_m < best.residual_m:
+                best, best_i = trial, skip
+        if best is None or not best.residual_m < fix.residual_m:
+            break
+        fix = best
+        fix.flags.add(FLAG_NLOS_DROPPED)
+        keep = np.arange(len(wd)) != best_i
+        wa, wd = wa[keep], wd[keep]
+    return fix
+
+
 def rssi_to_dist(rssi_dbm: float, p0_dbm: float, n_exp: float) -> float:
     return 10.0 ** ((p0_dbm - rssi_dbm) / (10.0 * n_exp)) if n_exp > 0 else math.nan
 
 
 # ---------------------------------------------------------------------------
-# Filter (mirrors ips_filter.c)
+# Filters (mirror ips_filter.c)
 # ---------------------------------------------------------------------------
 
 class MedianEma:
-    """Median of the last 5 samples, then an EMA; restarts after a long gap."""
+    """Median of the last `length` samples, then an EMA; restarts after a long gap."""
 
     def __init__(self) -> None:
         self.reset()
@@ -236,11 +292,13 @@ class MedianEma:
     def has_value(self) -> bool:
         return self.last_ms is not None
 
-    def add(self, sample: float, t_ms: int, alpha: float, reset_after_ms: int) -> float:
+    def add(self, sample: float, t_ms: int, alpha: float, reset_after_ms: int,
+            length: int = 3) -> float:
+        length = min(max(length, 1), MEDIAN_MAX)
         if self.last_ms is not None and t_ms - self.last_ms > reset_after_ms:
             self.reset()
         self.win.append(sample)
-        if len(self.win) > MEDIAN_LEN:
+        if len(self.win) > length:
             self.win.pop(0)
         med = float(np.median(self.win))
         self.ema = med if not self.has_value else alpha * med + (1.0 - alpha) * self.ema
@@ -251,12 +309,54 @@ class MedianEma:
         return self.last_ms is not None and now_ms - self.last_ms <= max_age_ms
 
 
+def _clampf(v: float, lo: float, hi: float) -> float:
+    return lo if v < lo else (hi if v > hi else v)
+
+
+class AlphaBeta:
+    """Alpha-beta position tracker (mirrors ips_tracker_update). Per axis:
+    predict x + v*dt, then correct by the error r = meas - prediction:
+    x = pred + alpha*r, v = v + (beta/dt)*r. Restarts after a long gap."""
+
+    def __init__(self, alpha: float, beta: float, max_speed: float, reset_after_ms: int):
+        self.alpha, self.beta = alpha, beta
+        self.max_speed, self.reset_after_ms = max_speed, reset_after_ms
+        self.has_value = False
+        self.last_ms = 0
+        self.x = [0.0, 0.0, 0.0]
+        self.v = [0.0, 0.0, 0.0]
+
+    def update(self, meas, m: int, t_ms: int, room) -> list[float]:
+        dt_ms = t_ms - self.last_ms
+        if not self.has_value or dt_ms > self.reset_after_ms or dt_ms < 0:
+            self.v = [0.0, 0.0, 0.0]
+            for k in range(m):
+                self.x[k] = _clampf(float(meas[k]), 0.0, float(room[k]))
+            self.has_value = True
+            self.last_ms = t_ms
+            return self.x[:m]
+        dt = dt_ms / 1000.0
+        for k in range(m):
+            if dt_ms > 0:
+                pred = self.x[k] + self.v[k] * dt
+                r = float(meas[k]) - pred
+                self.x[k] = pred + self.alpha * r
+                self.v[k] = _clampf(self.v[k] + (self.beta / dt) * r,
+                                    -self.max_speed, self.max_speed)
+            else:
+                self.x[k] = self.x[k] + self.alpha * (float(meas[k]) - self.x[k])
+            self.x[k] = _clampf(self.x[k], 0.0, float(room[k]))
+        self.last_ms = t_ms
+        return self.x[:m]
+
+
 # ---------------------------------------------------------------------------
-# Whole pipeline (mirrors the mobile's position task)
+# Whole pipeline (mirrors ips_pipeline.c)
 # ---------------------------------------------------------------------------
 
 class Pipeline:
-    """Feed RNG records in; call solve(t_ms) at the end of each round."""
+    """Feed RNG records in with add_range(); call solve(t_ms) whenever the
+    mobile would (after every range, or at the end of each round)."""
 
     def __init__(self, cfg: RoomCfg, params: Params = Params()) -> None:
         self.cfg = cfg
@@ -264,14 +364,20 @@ class Pipeline:
         self.room = np.array(cfg.size, float)
         self.dist = {a.id: MedianEma() for a in cfg.anchors}
         self.rssi = {a.id: MedianEma() for a in cfg.anchors}
+        p = params
+        self.trackers = {m: AlphaBeta(p.track_alpha, p.track_beta, p.track_max_speed,
+                                      p.track_reset_ms)
+                         for m in ("ftm3d", "fixedz", "rssi")}
 
     def add_range(self, rec: RangeRecord) -> None:
         if rec.anchor not in self.dist or not rec.ok:
             return
         p = self.params
-        self.dist[rec.anchor].add(rec.dist_cm / 100.0, rec.t_ms, p.ema_alpha, p.stale_ms)
+        self.dist[rec.anchor].add(rec.dist_cm / 100.0, rec.t_ms, p.ema_alpha, p.stale_ms,
+                                  p.median_len)
         if rec.rssi is not None:
-            self.rssi[rec.anchor].add(float(rec.rssi), rec.t_ms, p.ema_alpha, p.stale_ms)
+            self.rssi[rec.anchor].add(float(rec.rssi), rec.t_ms, p.ema_alpha, p.stale_ms,
+                                      p.median_len)
 
     def _collect(self, filters: dict[int, MedianEma], t_ms: int, to_dist):
         pos, d = [], []
@@ -286,22 +392,35 @@ class Pipeline:
             d.append(di)
         return np.array(pos).reshape(-1, 3), np.array(d)
 
+    def _track(self, method: str, three_d: bool, t_ms: int, fix: Fix) -> None:
+        if not self.params.track or np.isnan(fix.p[0]) or np.isnan(fix.p[1]):
+            return
+        m = 3 if three_d and not np.isnan(fix.p[2]) else 2
+        out = self.trackers[method].update(fix.p, m, t_ms, self.room)
+        fix.p = fix.p.copy()
+        fix.p[:m] = out
+
     def solve(self, t_ms: int) -> list[PosRecord]:
         p = self.params
         out: list[PosRecord] = []
-        pos, d = self._collect(self.dist, t_ms,
-                               lambda a, v: a.cal_a * v + a.cal_b_m)
-        if "ftm3d" in p.methods:
-            out.append(to_record(t_ms, "ftm3d", solve_3d(
-                self.room, pos, d, p.sigma_r_m, p.z_assumed_m, p.max_iter, p.cond_max)))
+        pos, d = self._collect(self.dist, t_ms, lambda a, v: a.cal_a * v + a.cal_b_m)
+        # ftm3d is always computed (the firmware always prints it).
+        fix = solve_robust(True, self.room, pos, d, p.sigma_r_m, p.z_assumed_m,
+                           p.max_iter, p.cond_max, p.nlos_max_drop, p.nlos_resid_m)
+        self._track("ftm3d", True, t_ms, fix)
+        out.append(to_record(t_ms, "ftm3d", fix))
         if "fixedz" in p.methods:
-            out.append(to_record(t_ms, "fixedz", solve_fixedz(
-                self.room, pos, d, p.sigma_r_m, p.z_assumed_m, p.max_iter, p.cond_max)))
+            fix = solve_robust(False, self.room, pos, d, p.sigma_r_m, p.z_assumed_m,
+                               p.max_iter, p.cond_max, p.nlos_max_drop, p.nlos_resid_m)
+            self._track("fixedz", False, t_ms, fix)
+            out.append(to_record(t_ms, "fixedz", fix))
         if "rssi" in p.methods:
             pos, d = self._collect(self.rssi, t_ms,
                                    lambda a, v: rssi_to_dist(v, a.rssi_p0_dbm, a.rssi_n))
-            out.append(to_record(t_ms, "rssi", solve_3d(
-                self.room, pos, d, p.rssi_sigma_m, p.z_assumed_m, p.max_iter, p.cond_max)))
+            fix = solve_3d(self.room, pos, d, p.rssi_sigma_m, p.z_assumed_m,
+                           p.max_iter, p.cond_max)
+            self._track("rssi", True, t_ms, fix)
+            out.append(to_record(t_ms, "rssi", fix))
         return out
 
 
@@ -322,9 +441,9 @@ def replay_log(records: Iterable[Record], cfg: RoomCfg,
                params: Params = Params()) -> Iterator[PosRecord]:
     """Re-solves a logged session from its RNG lines.
 
-    The mobile solves once per round (after every found anchor was tried),
-    which the log shows as its POS lines. Here a round ends at each logged
-    ftm3d POS line, so the re-solved positions line up one-to-one with the
+    The mobile prints an ftm3d POS line every time it solves (after every
+    range, or once per round), so a solve happens here at each logged ftm3d
+    POS line and the re-solved positions line up one-to-one with the
     on-device ones."""
     pipe = Pipeline(cfg, params)
     for rec in records:

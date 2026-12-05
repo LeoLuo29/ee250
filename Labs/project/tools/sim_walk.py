@@ -2,16 +2,20 @@
 
 Simulates the mobile carried around the room: FTM ranges with noise and
 occasional non-line-of-sight (NLOS) reflections that read too long, RSSI from
-a path-loss model, some failed sessions, and the on-device pipeline
-(ips_ref.Pipeline, identical math to the firmware) producing the POS lines.
+a path-loss model, failed sessions that cost the full timeout, and the
+on-device pipeline (ips_ref.Pipeline, identical math to the firmware)
+producing the POS lines.
 
-The output replays in the visualizer with no hardware:
+Session timing follows what the hardware showed on 2026-12-04: the responder
+sends FTM frames in bursts of 8, 100 ms apart, so 8 frames take ~70 ms and
+16 frames ~210 ms per anchor.
 
-    python3 -m tools.sim_walk                       # writes eval/sample/synthetic_walk.csv
+    python3 -m tools.sim_walk                        # writes eval/sample/synthetic_walk.csv
+    python3 -m tools.sim_walk --compare              # old vs. new settings: error and lag
     visual/build/ips_visual --replay eval/sample/synthetic_walk.csv
 
-It also prints the error of each method against the true path, a first
-estimate of what accuracy to expect.
+It prints each method's error against the true path and its LAG: the time
+shift that best lines the estimated path up with the true one.
 
 Written with AI assistance (Claude); reviewed and tested by the team.
 """
@@ -21,17 +25,26 @@ from __future__ import annotations
 import argparse
 import math
 import sys
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 
 from .ips_config import RoomCfg, load_config
-from .ips_ref import Params, Pipeline
+from .ips_ref import PARAMS_BEFORE, Params, Pipeline
 from .ips_serial import RangeRecord, format_record
 
 PROJECT = Path(__file__).resolve().parent.parent
 SPEED_OF_LIGHT = 299_792_458.0
+FRAMES_PER_BURST = 8
+BURST_GAP_MS = 100
+
+
+def session_ms(frames: int) -> float:
+    """Typical time of one successful FTM session (fit to the 2026-12-04 logs)."""
+    bursts = math.ceil(frames / FRAMES_PER_BURST)
+    return 40 + 30 * bursts + BURST_GAP_MS * (bursts - 1)
 
 
 def true_path(t: float, room: np.ndarray) -> np.ndarray:
@@ -45,24 +58,50 @@ def true_path(t: float, room: np.ndarray) -> np.ndarray:
                      1.0 + 0.3 * math.sin(2 * math.pi * t / 20.0)])
 
 
+@dataclass
+class Track:
+    """Estimated positions of one method over time, for scoring."""
+    t: list[float] = field(default_factory=list)
+    est: list[np.ndarray] = field(default_factory=list)
+
+
 def simulate(cfg: RoomCfg, params: Params, seconds: float, seed: int,
-             sigma_m: float, nlos_prob: float, fail_prob: float,
-             frames: int) -> tuple[list[str], dict[str, list[tuple[float, float]]]]:
+             sigma_m: float, nlos_prob: float, fail_prob: float, frames: int,
+             timeout_ms: int = 500) -> tuple[list[str], dict[str, Track]]:
     rng = np.random.default_rng(seed)
     room = np.array(cfg.size)
     pipe = Pipeline(cfg, params)
     lines: list[str] = []
-    errors: dict[str, list[tuple[float, float]]] = {m: [] for m in params.methods}
+    tracks: dict[str, Track] = {m: Track() for m in ("ftm3d", "fixedz", "rssi")}
+    t0 = 1500                                # the mobile's uptime when ranging starts
 
-    t_ms = 1500                              # the mobile's uptime when ranging starts
-    while t_ms < seconds * 1000 + 1500:
+    def emit(t_ms: int) -> None:
+        for pos in pipe.solve(t_ms):
+            lines.append(format_record(pos))
+            if pos.method == "ftm3d" and pos.x is not None:
+                z = pos.z if pos.z is not None else math.nan
+                lines.append(
+                    f"POS  x={pos.x:5.2f} m  y={pos.y:5.2f} m  z={z:5.2f} m  "
+                    f"(+/- {pos.sx or math.nan:.2f}, {pos.sy or math.nan:.2f}, "
+                    f"{pos.sz or math.nan:.2f})  n={pos.n_anchors}  "
+                    f"{'|'.join(pos.flags) or 'ok'}")
+            if pos.x is not None and pos.y is not None:
+                tr = tracks[pos.method]
+                tr.t.append((t_ms - t0) / 1000.0)
+                tr.est.append(np.array([pos.x, pos.y,
+                                        pos.z if pos.z is not None else math.nan]))
+
+    t_ms = t0
+    while t_ms < seconds * 1000 + t0:
         for a in cfg.anchors:
-            t_ms += int(rng.normal(70, 10))  # one FTM session
-            p = true_path((t_ms - 1500) / 1000.0, room)
+            failed = rng.random() < fail_prob
+            status = str(rng.choice(["noresp", "timeout", "novalid"])) if failed else "ok"
+            dur = timeout_ms if status == "timeout" else session_ms(frames)
+            t_ms += max(1, int(round(dur + rng.normal(0, 8))))
+            p = true_path((t_ms - t0) / 1000.0, room)
             d_true = float(np.linalg.norm(a.pos - p))
-            if rng.random() < fail_prob:
-                rec = RangeRecord(t_ms, a.id, None, None, None, 0,
-                                  str(rng.choice(["noresp", "timeout", "novalid"])))
+            if failed:
+                rec = RangeRecord(t_ms, a.id, None, None, None, 0, status)
             else:
                 d = d_true + rng.normal(0, sigma_m)
                 if rng.random() < nlos_prob:
@@ -76,22 +115,47 @@ def simulate(cfg: RoomCfg, params: Params, seconds: float, seed: int,
                     frames - int(rng.integers(0, 3)), "ok")
             lines.append(format_record(rec))
             pipe.add_range(rec)
+            if params.solve_every_range:
+                emit(t_ms)
+        if not params.solve_every_range:
+            emit(t_ms)
+    return lines, tracks
 
-        truth = true_path((t_ms - 1500) / 1000.0, room)
-        for pos in pipe.solve(t_ms):
-            lines.append(format_record(pos))
-            if pos.method == "ftm3d" and pos.x is not None:
-                lines.append(
-                    f"POS  x={pos.x:5.2f} m  y={pos.y:5.2f} m  "
-                    f"z={(pos.z if pos.z is not None else math.nan):5.2f} m  "
-                    f"(+/- {pos.sx or math.nan:.2f}, {pos.sy or math.nan:.2f}, "
-                    f"{pos.sz or math.nan:.2f})  n={pos.n_anchors}  "
-                    f"{'|'.join(pos.flags) or 'ok'}")
-            if pos.x is not None and pos.y is not None:
-                h = math.hypot(pos.x - truth[0], pos.y - truth[1])
-                v = abs(pos.z - truth[2]) if pos.z is not None else math.nan
-                errors[pos.method].append((h, v))
-    return lines, errors
+
+def score(track: Track, room: np.ndarray, three_d: bool) -> dict[str, float]:
+    """Error against the true path, and the lag that best explains it."""
+    if not track.t:
+        return {}
+    t = np.array(track.t)
+    est = np.array(track.est)
+    truth = np.array([true_path(ti, room) for ti in t])
+    h = np.hypot(est[:, 0] - truth[:, 0], est[:, 1] - truth[:, 1])
+    v = np.abs(est[:, 2] - truth[:, 2]) if three_d else np.array([])
+    v = v[~np.isnan(v)]
+
+    # Lag: compare the estimate at t with the truth at t - tau; the tau with
+    # the smallest mean horizontal error is how far behind the estimate runs.
+    best_tau, best_err = 0.0, math.inf
+    for tau in np.arange(0.0, 4.0, 0.05):
+        shifted = np.array([true_path(ti - tau, room) for ti in t])
+        err = float(np.mean(np.hypot(est[:, 0] - shifted[:, 0], est[:, 1] - shifted[:, 1])))
+        if err < best_err:
+            best_tau, best_err = float(tau), err
+    rate = (len(t) - 1) / (t[-1] - t[0]) if len(t) > 1 and t[-1] > t[0] else math.nan
+    return {"rate_hz": rate, "h_med": float(np.median(h)), "h_p90": float(np.percentile(h, 90)),
+            "v_med": float(np.median(v)) if len(v) else math.nan, "lag_s": best_tau}
+
+
+def print_scores(title: str, tracks: dict[str, Track], room: np.ndarray) -> None:
+    print(f"{title}\n  method   updates   horiz. error median / p90   lag    vert. median",
+          file=sys.stderr)
+    for method, tr in tracks.items():
+        s = score(tr, room, method != "fixedz")
+        if not s:
+            continue
+        v = f"{s['v_med']:5.2f} m" if not math.isnan(s["v_med"]) else "    -"
+        print(f"  {method:7s} {s['rate_hz']:5.1f} Hz     {s['h_med']:5.2f} m / {s['h_p90']:5.2f} m"
+              f"     {s['lag_s']:4.2f} s   {v}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -102,37 +166,35 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--sigma", type=float, default=0.4, help="FTM range noise, meters")
     ap.add_argument("--nlos", type=float, default=0.15, help="chance a range is a long reflection")
-    ap.add_argument("--fail", type=float, default=0.03, help="chance an FTM session fails")
-    ap.add_argument("--frames", type=int, default=16)
+    ap.add_argument("--fail", type=float, default=0.05, help="chance an FTM session fails")
+    ap.add_argument("--frames", type=int, default=8)
+    ap.add_argument("--timeout", type=int, default=500, help="FTM session timeout, ms")
+    ap.add_argument("--compare", action="store_true",
+                    help="also simulate the settings before the latency changes and compare")
     args = ap.parse_args(argv)
 
     cfg = load_config(args.config)
-    lines, errors = simulate(cfg, Params(), args.seconds, args.seed,
-                             args.sigma, args.nlos, args.fail, args.frames)
+    room = np.array(cfg.size)
+    lines, tracks = simulate(cfg, Params(), args.seconds, args.seed, args.sigma,
+                             args.nlos, args.fail, args.frames, args.timeout)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     header = [
         f"# IPS log started {datetime.now().isoformat(timespec='seconds')}",
         "# source: SYNTHETIC (tools/sim_walk.py), not real hardware",
         f"# sim: seconds={args.seconds} seed={args.seed} sigma={args.sigma} m "
-        f"nlos={args.nlos} fail={args.fail} frames={args.frames}",
+        f"nlos={args.nlos} fail={args.fail} frames={args.frames} timeout={args.timeout} ms",
     ]
     args.out.write_text("\n".join(header + lines) + "\n")
-    print(f"wrote {args.out} ({len(lines)} lines)", file=sys.stderr)
+    print(f"wrote {args.out} ({len(lines)} lines)\n", file=sys.stderr)
 
-    print("error vs. true path (m)       horizontal: median  p90 | vertical: median  p90",
-          file=sys.stderr)
-    for method, errs in errors.items():
-        if not errs:
-            continue
-        h = np.array([e[0] for e in errs])
-        v = np.array([e[1] for e in errs])
-        v = v[~np.isnan(v)]
-        vtxt = (f"{np.median(v):6.2f} {np.percentile(v, 90):5.2f}"
-                if method != "fixedz" and len(v) else "     -     -")
-        print(f"  {method:7s} ({len(h):4d} fixes)       "
-              f"{np.median(h):6.2f} {np.percentile(h, 90):5.2f} |          {vtxt}",
-              file=sys.stderr)
+    if args.compare:
+        _, before = simulate(cfg, PARAMS_BEFORE, args.seconds, args.seed, args.sigma,
+                             args.nlos, args.fail, frames=16, timeout_ms=2000)
+        print_scores("BEFORE (16 frames, 2 s timeout, solve per round, median 5, "
+                     "EMA 0.4, no tracker):", before, room)
+        print(file=sys.stderr)
+    print_scores("NOW (current settings):", tracks, room)
     return 0
 
 

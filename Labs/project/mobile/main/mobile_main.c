@@ -8,8 +8,9 @@
  *   2. ranging task: runs one FTM (802.11mc Fine Timing Measurement) session
  *      per anchor in turn. The radio hardware timestamps the round trip, so
  *      the two boards' clocks don't need to agree;
- *   3. position task: filters each anchor's ranges (median + EMA), applies
- *      calibration, solves the position (ips_solver.c) and prints it.
+ *   3. position task: after every range, runs the pipeline (ips_pipeline.c):
+ *      per-anchor median + EMA, calibration, solve with blocked-anchor
+ *      rejection, alpha-beta tracker; prints the result.
  *
  * Only the position task prints RNG/POS lines, so lines never interleave.
  *
@@ -45,8 +46,7 @@
 #include "nvs_flash.h"
 
 #include "anchors_config.h"   /* generated from config/anchors.json */
-#include "ips_filter.h"
-#include "ips_solver.h"
+#include "ips_pipeline.h"
 
 #if !CONFIG_ESP_WIFI_FTM_ENABLE || !CONFIG_ESP_WIFI_FTM_INITIATOR_SUPPORT
 #error "FTM initiator is disabled: set CONFIG_ESP_WIFI_FTM_ENABLE=y and CONFIG_ESP_WIFI_FTM_INITIATOR_SUPPORT=y (see sdkconfig.defaults)"
@@ -58,6 +58,29 @@
 
 #define OUT_CSV   (CONFIG_IPS_OUTPUT_BOTH || CONFIG_IPS_OUTPUT_CSV)
 #define OUT_HUMAN (CONFIG_IPS_OUTPUT_BOTH || CONFIG_IPS_OUTPUT_HUMAN)
+
+/* A Kconfig bool that is off is left undefined, not 0: turn the ones used in
+ * C expressions into 0/1. */
+#if CONFIG_IPS_SOLVE_EVERY_RANGE
+#define SOLVE_EVERY_RANGE 1
+#else
+#define SOLVE_EVERY_RANGE 0
+#endif
+#if CONFIG_IPS_WIFI_DRIVER_LOGS
+#define WIFI_DRIVER_LOGS 1
+#else
+#define WIFI_DRIVER_LOGS 0
+#endif
+#if CONFIG_IPS_METHOD_FIXEDZ
+#define METHOD_FIXEDZ true
+#else
+#define METHOD_FIXEDZ false
+#endif
+#if CONFIG_IPS_METHOD_RSSI
+#define METHOD_RSSI true
+#else
+#define METHOD_RSSI false
+#endif
 
 #define FTM_DONE_BIT        BIT0
 #define MAX_SCAN_RECORDS    32
@@ -379,8 +402,7 @@ static void ranging_task(void *arg)
 /* Position task                                                             */
 /* ------------------------------------------------------------------------ */
 
-static ips_filter_t s_dist_filter[IPS_NUM_ANCHORS];  /* meters */
-static ips_filter_t s_rssi_filter[IPS_NUM_ANCHORS];  /* dBm */
+static ips_pipeline_t s_pipe;   /* filters, solver, tracker (ips_pipeline.c) */
 
 static void print_rng(const range_msg_t *m)
 {
@@ -422,91 +444,66 @@ static void print_pos(int64_t t_ms, const char *method, const ips_fix_t *f)
 #endif
 }
 
-/* Collects the anchors with a fresh filtered value from `filt` into pos/d,
- * with d converted by `to_dist`. Returns the count. */
-typedef double (*to_dist_fn)(int idx, double filtered);
-
-static double dist_from_ftm(int idx, double filtered_m)
+static void pipeline_init(void)
 {
-    return IPS_ANCHORS[idx].cal_a * filtered_m + IPS_ANCHORS[idx].cal_b_m;
-}
-
-static double dist_from_rssi(int idx, double filtered_dbm)
-{
-    return ips_rssi_to_dist(filtered_dbm, IPS_ANCHORS[idx].rssi_p0_dbm,
-                            IPS_ANCHORS[idx].rssi_n);
-}
-
-static int collect(const ips_filter_t filt[], int64_t t_ms, to_dist_fn to_dist,
-                   double pos[][3], double d[])
-{
-    int n = 0;
-    for (int i = 0; i < IPS_NUM_ANCHORS; i++) {
-        if (!ips_filter_fresh(&filt[i], t_ms, CONFIG_IPS_STALE_MS)) continue;
-        const double di = to_dist(i, filt[i].ema);
-        if (!(di >= 0.0)) continue;   /* also rejects NaN */
-        pos[n][0] = IPS_ANCHORS[i].x;
-        pos[n][1] = IPS_ANCHORS[i].y;
-        pos[n][2] = IPS_ANCHORS[i].z;
-        d[n] = di;
-        n++;
-    }
-    return n;
+    const ips_pipeline_cfg_t cfg = {
+        .solver = {
+            .room = {IPS_ROOM_X, IPS_ROOM_Y, IPS_ROOM_Z},
+            .max_iter = CONFIG_IPS_GN_MAX_ITER,
+            .cond_max = CONFIG_IPS_COND_MAX,
+        },
+        .median_len = CONFIG_IPS_MEDIAN_LEN,
+        .ema_alpha = CONFIG_IPS_EMA_ALPHA_PCT / 100.0,
+        .stale_ms = CONFIG_IPS_STALE_MS,
+        .sigma_r_m = CONFIG_IPS_SIGMA_R_CM / 100.0,
+        .rssi_sigma_m = CONFIG_IPS_RSSI_SIGMA_CM / 100.0,
+        .z_assumed_m = CONFIG_IPS_Z_ASSUMED_CM / 100.0,
+        .nlos_max_drop = CONFIG_IPS_NLOS_MAX_DROP,
+        .nlos_resid_m = CONFIG_IPS_NLOS_RESIDUAL_CM / 100.0,
+#if CONFIG_IPS_TRACK_ENABLE
+        .track = true,
+        .tracker = {
+            .alpha = CONFIG_IPS_TRACK_ALPHA_PCT / 100.0,
+            .beta = CONFIG_IPS_TRACK_BETA_PCT / 100.0,
+            .max_speed_mps = CONFIG_IPS_TRACK_MAX_SPEED_CMPS / 100.0,
+            .reset_after_ms = CONFIG_IPS_TRACK_RESET_MS,
+        },
+#else
+        .track = false,
+#endif
+        .method_fixedz = METHOD_FIXEDZ,
+        .method_rssi = METHOD_RSSI,
+    };
+    ips_pipeline_init(&s_pipe, &cfg, IPS_ANCHORS, IPS_NUM_ANCHORS);
 }
 
 static void solve_and_print(int64_t t_ms)
 {
-    const ips_solver_cfg_t cfg = {
-        .room = {IPS_ROOM_X, IPS_ROOM_Y, IPS_ROOM_Z},
-        .max_iter = CONFIG_IPS_GN_MAX_ITER,
-        .cond_max = CONFIG_IPS_COND_MAX,
-    };
-    const double sigma_r = CONFIG_IPS_SIGMA_R_CM / 100.0;
-    const double z_assumed = CONFIG_IPS_Z_ASSUMED_CM / 100.0;
-    double pos[IPS_MAX_ANCHORS][3], d[IPS_MAX_ANCHORS];
-    ips_fix_t fix;
-
-    int n = collect(s_dist_filter, t_ms, dist_from_ftm, pos, d);
-    ips_solve_3d(&cfg, n, (const double (*)[3])pos, d, sigma_r, z_assumed, &fix);
-    print_pos(t_ms, "ftm3d", &fix);
-
-#if CONFIG_IPS_METHOD_FIXEDZ
-    ips_solve_fixedz(&cfg, n, (const double (*)[3])pos, d, sigma_r, z_assumed, &fix);
-    print_pos(t_ms, "fixedz", &fix);
-#endif
-
-#if CONFIG_IPS_METHOD_RSSI
-    n = collect(s_rssi_filter, t_ms, dist_from_rssi, pos, d);
-    ips_solve_3d(&cfg, n, (const double (*)[3])pos, d,
-                 CONFIG_IPS_RSSI_SIGMA_CM / 100.0, z_assumed, &fix);
-    print_pos(t_ms, "rssi", &fix);
-#endif
+    ips_pos_t out[IPS_NUM_METHODS];
+    const int n = ips_pipeline_solve(&s_pipe, t_ms, out);
+    for (int i = 0; i < n; i++) print_pos(t_ms, out[i].method, &out[i].fix);
 }
 
 static void position_task(void *arg)
 {
-    const double alpha = CONFIG_IPS_EMA_ALPHA_PCT / 100.0;
-    for (int i = 0; i < IPS_NUM_ANCHORS; i++) {
-        ips_filter_reset(&s_dist_filter[i]);
-        ips_filter_reset(&s_rssi_filter[i]);
-    }
     for (;;) {
         range_msg_t m;
         if (xQueueReceive(s_queue, &m, portMAX_DELAY) != pdTRUE) continue;
 
         if (m.kind == MSG_ROUND_END) {
-            solve_and_print(m.t_ms);
+            /* Every found anchor was tried once. In per-range mode the
+             * position was already updated after each range. */
+            if (!SOLVE_EVERY_RANGE) solve_and_print(m.t_ms);
             continue;
         }
         print_rng(&m);
         if (strcmp(m.status, "ok") == 0) {
-            ips_filter_add(&s_dist_filter[m.idx], m.dist_cm / 100.0, m.t_ms,
-                           alpha, CONFIG_IPS_STALE_MS);
-            if (m.has_rssi) {
-                ips_filter_add(&s_rssi_filter[m.idx], (double)m.rssi, m.t_ms,
-                               alpha, CONFIG_IPS_STALE_MS);
-            }
+            ips_pipeline_add_range(&s_pipe, m.idx, m.t_ms, m.dist_cm / 100.0,
+                                   m.has_rssi, (double)m.rssi);
         }
+        /* Solving after every range (ok or not) gives N times more updates
+         * than once per round with N anchors. */
+        if (SOLVE_EVERY_RANGE) solve_and_print(m.t_ms);
     }
 }
 
@@ -522,7 +519,10 @@ void app_main(void)
         ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(ret);
-    esp_log_level_set("wifi", ESP_LOG_WARN);
+    /* The WiFi driver logs 3 lines per FTM session at warning level. At ~10
+     * sessions/s that crowds the serial link, so hide them unless asked. */
+    esp_log_level_set("wifi", WIFI_DRIVER_LOGS ? ESP_LOG_WARN : ESP_LOG_ERROR);
+    pipeline_init();
 
     s_ftm_events = xEventGroupCreate();
     s_queue = xQueueCreate(QUEUE_LEN, sizeof(range_msg_t));

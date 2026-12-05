@@ -5,8 +5,9 @@
  * Build:  cc -O2 -std=c99 -I../main solver_host.c ../main/ips_solver.c -lm
  *
  * Reads one case per line from stdin:
- *   <method 3d|fz> <n> <sigma_r> <z> <room_x> <room_y> <room_z> <max_iter>
- *   <cond_max> then n times <ax> <ay> <az> <d>
+ *   <method 3d|fz|3dr|fzr> <n> <sigma_r> <z> <room_x> <room_y> <room_z>
+ *   <max_iter> <cond_max> <max_drop> <resid_max> then n times <ax> <ay> <az> <d>
+ * ("r" = ips_solve_robust with max_drop / resid_max; ignored otherwise)
  * and prints one line per case:
  *   <x> <y> <z> <sx> <sy> <sz> <residual> <flags or ->
  *
@@ -20,12 +21,12 @@
 int main(void)
 {
     char method[8];
-    int n;
-    double sigma, z;
+    int n, max_drop;
+    double sigma, z, resid_max;
     ips_solver_cfg_t cfg;
-    while (scanf("%7s %d %lf %lf %lf %lf %lf %d %lf", method, &n, &sigma, &z,
+    while (scanf("%7s %d %lf %lf %lf %lf %lf %d %lf %d %lf", method, &n, &sigma, &z,
                  &cfg.room[0], &cfg.room[1], &cfg.room[2], &cfg.max_iter,
-                 &cfg.cond_max) == 9) {
+                 &cfg.cond_max, &max_drop, &resid_max) == 11) {
         double a[IPS_MAX_ANCHORS][3], d[IPS_MAX_ANCHORS];
         if (n < 0 || n > IPS_MAX_ANCHORS) return 2;
         for (int i = 0; i < n; i++) {
@@ -34,10 +35,13 @@ int main(void)
         ips_fix_t f;
         if (strcmp(method, "3d") == 0) {
             ips_solve_3d(&cfg, n, (const double (*)[3])a, d, sigma, z, &f);
+        } else if (strcmp(method, "3dr") == 0 || strcmp(method, "fzr") == 0) {
+            ips_solve_robust(&cfg, method[0] == '3', n, (const double (*)[3])a, d, sigma, z,
+                             max_drop, resid_max, &f);
         } else {
             ips_solve_fixedz(&cfg, n, (const double (*)[3])a, d, sigma, z, &f);
         }
-        char flags[64];
+        char flags[96];
         ips_flags_str(f.flags, flags, sizeof(flags));
         printf("%.12g %.12g %.12g %.12g %.12g %.12g %.12g %s\n", f.p[0], f.p[1], f.p[2],
                f.s[0], f.s[1], f.s[2], f.residual_m, flags[0] ? flags : "-");
