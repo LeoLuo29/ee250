@@ -1,10 +1,14 @@
-// Unit tests for the non-GUI core: parser, config, view transform, trace model.
+// Unit tests for the non-GUI core: parser, config, view transform, trace model,
+// calibration recorder.
+#include "calibration.h"
 #include "records.h"
 #include "roomconfig.h"
 #include "tracemodel.h"
 #include "viewtransform.h"
 
+#include <QFile>
 #include <QJsonDocument>
+#include <QTemporaryDir>
 #include <QtTest>
 
 using namespace ips;
@@ -219,6 +223,87 @@ private slots:
         feed("RNG,3,1,200.0,0,-45,16,ok", 18.0);                    // other anchor keeps data flowing
         QCOMPARE(m.stationLink(0, 18.1), StationLink::Lost);        // nothing from 0 for > 5 s
         QCOMPARE(m.stationLink(1, 18.1), StationLink::Linked);
+    }
+
+    // --- calibration recorder -----------------------------------------------------
+    void calibRecordsUntilDurationByDeviceTime() {
+        QTemporaryDir dir;
+        CalibrationRecorder rec(dir.filePath("session"));
+        QVERIFY(rec.start(1.0, 2.0, 0.75, 2.0));        // 2 s of the mobile's time
+        auto feed = [&](const QString &l) { return rec.addLine(l, parseLine(l)); };
+        QVERIFY(!feed("POS,1000,ftm3d,1,2,0.7,,,,0.1,5,"));   // ignored: not a range
+        QVERIFY(!feed("I (123) ips_mobile: hello"));          // ignored: not a record
+        QVERIFY(!feed("RNG,1000,0,250.0,0,-40,8,ok"));
+        QVERIFY(!feed("RNG,1500,1,,,,8,novalid"));            // saved, but not counted
+        QVERIFY(!feed("RNG,2000,1,310.0,0,-45,8,ok"));
+        QCOMPARE(rec.progress(), 0.5);
+        QVERIFY(feed("RNG,3000,0,251.0,0,-40,8,ok"));         // 2 s reached: spot done
+        QVERIFY(!rec.recording());
+        QCOMPARE(rec.spots().size(), 1);
+        const CalSpot &s = rec.spots().first();
+        QCOMPARE(s.number, 1);
+        QCOMPARE(s.okSamples.value(0), 2);
+        QCOMPARE(s.okSamples.value(1), 1);
+        QCOMPARE(s.fewestSamples({0, 1}), 1);
+        QCOMPARE(s.fewestSamples({0, 1, 2}), 0);              // anchor 2 never ranged
+        QFile f(s.path);
+        QVERIFY(f.open(QIODevice::ReadOnly | QIODevice::Text));
+        const QStringList lines = QString::fromUtf8(f.readAll()).split('\n', Qt::SkipEmptyParts);
+        QCOMPARE(lines.size(), 5);                            // header + 4 RNG lines
+        QVERIFY(lines[0].startsWith('#'));
+        QCOMPARE(lines[2], QString("RNG,1500,1,,,,8,novalid"));
+    }
+
+    void calibRebootRestartsTheClock() {
+        QTemporaryDir dir;
+        CalibrationRecorder rec(dir.path());
+        QVERIFY(rec.start(0, 0, 0, 1.0));
+        auto feed = [&](const QString &l) { return rec.addLine(l, parseLine(l)); };
+        QVERIFY(!feed("RNG,90000,0,100.0,0,-40,8,ok"));
+        QVERIFY(!feed("RNG,500,0,100.0,0,-40,8,ok"));         // board rebooted: t jumps back
+        QVERIFY(!feed("RNG,1400,0,100.0,0,-40,8,ok"));        // 0.9 s since the reboot
+        QVERIFY(feed("RNG,1500,0,100.0,0,-40,8,ok"));
+    }
+
+    void calibCancelDropsTheFile() {
+        QTemporaryDir dir;
+        CalibrationRecorder rec(dir.path());
+        QVERIFY(rec.start(1, 1, 1, 30));
+        const QString path = rec.current()->path;
+        QVERIFY(QFile::exists(path));
+        rec.cancel();
+        QVERIFY(!rec.recording());
+        QVERIFY(!QFile::exists(path));
+        QVERIFY(rec.spots().isEmpty());
+        QVERIFY(rec.start(1, 1, 1, 30));                      // stop early, keep the data
+        rec.addLine("RNG,1,0,100.0,0,-40,8,ok", parseLine("RNG,1,0,100.0,0,-40,8,ok"));
+        rec.finishNow();
+        QCOMPARE(rec.spots().size(), 1);
+        QCOMPARE(rec.spots().first().number, 2);              // numbers are not reused
+    }
+
+    void calibArgsForCalibPy() {
+        QTemporaryDir dir;
+        CalibrationRecorder rec(dir.path());
+        for (double x : {1.0, 4.0}) {
+            QVERIFY(rec.start(x, 2.5, 0.75, 1));
+            rec.finishNow();
+        }
+        const QStringList args = rec.calibArgs("/cfg/anchors.json", true);
+        QCOMPARE(args.mid(0, 2), QStringList({"-m", "tools.calib"}));
+        QCOMPARE(args[2], "@1.000,2.500,0.750=" + rec.spots()[0].path);
+        QCOMPARE(args[3], "@4.000,2.500,0.750=" + rec.spots()[1].path);
+        QCOMPARE(args.mid(4), QStringList({"--config", "/cfg/anchors.json", "--write"}));
+        QVERIFY(!rec.calibArgs("/c", false).contains("--write"));
+        rec.removeSpot(0);
+        QCOMPARE(rec.spots().size(), 1);
+    }
+
+    void calibParsesSigma() {
+        const QString out = "sigma_r after correction: 0.35 m  ->  menuconfig \"IPS mobile\" > "
+                            "IPS_SIGMA_R_CM = 35\n(dry run: add --write)";
+        QCOMPARE(CalibrationRecorder::sigmaCmFromOutput(out), std::optional<int>(35));
+        QVERIFY(!CalibrationRecorder::sigmaCmFromOutput("calib: no usable lines"));
     }
 };
 

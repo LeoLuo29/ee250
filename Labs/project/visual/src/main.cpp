@@ -10,7 +10,9 @@
 
 #include <QApplication>
 #include <QCommandLineParser>
+#include <QDateTime>
 #include <QDir>
+#include <QFileInfo>
 #include <QTextStream>
 #include <QTimer>
 
@@ -60,12 +62,16 @@ int main(int argc, char *argv[]) {
     const QCommandLineOption logOpt("log", "Start logging to eval/logs/ immediately.");
     const QCommandLineOption labelOpt("label", "Label for the log file name.", "label");
     const QCommandLineOption listOpt("list-ports", "List serial ports and exit.");
+    const QCommandLineOption pythonOpt(
+        "python", "Python with NumPy, for tools/calib.py (default: $IPS_PYTHON or python3).",
+        "path", qEnvironmentVariable("IPS_PYTHON", "python3"));
+    const QCommandLineOption calibOpt("calibrate", "Open the calibration window at startup.");
     QCommandLineOption exitOpt("exit-after", "Quit after N seconds (testing).", "s");
     exitOpt.setFlags(QCommandLineOption::HiddenFromHelp);
     QCommandLineOption shotOpt("screenshot", "Save a screenshot before --exit-after quits.", "png");
     shotOpt.setFlags(QCommandLineOption::HiddenFromHelp);
     cli.addOptions({portOpt, baudOpt, replayOpt, speedOpt, configOpt, trailOpt, truthOpt,
-                    logOpt, labelOpt, listOpt, exitOpt, shotOpt});
+                    logOpt, labelOpt, listOpt, pythonOpt, calibOpt, exitOpt, shotOpt});
     cli.process(app);
 
     if (cli.isSet(listOpt)) {
@@ -107,14 +113,22 @@ int main(int argc, char *argv[]) {
 
     ips::MainWindow window(source.get(), *room, trail, root + "/eval/logs",
                            root + "/eval/screenshots", truth);
+    window.setCalibrationSetup(
+        {root, QFileInfo(cli.value(configOpt)).absoluteFilePath(), cli.value(pythonOpt),
+         root + "/eval/calib/" + QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss")});
     window.show();
+    if (cli.isSet(calibOpt)) window.openCalibration();
     source->start();
     if (cli.isSet(logOpt)) window.startLogging(cli.value(labelOpt));
 
     if (cli.isSet(exitOpt)) {
         const QString shot = cli.value(shotOpt);
         QTimer::singleShot(int(cli.value(exitOpt).toDouble() * 1000), &window, [&window, shot] {
-            if (!shot.isEmpty()) window.saveScreenshot(shot);
+            if (!shot.isEmpty()) {
+                window.saveScreenshot(shot);
+                if (auto *calib = window.calibrationDialog(); calib && calib->isVisible())
+                    calib->grab().save(QString(shot).replace(".png", "_calib.png"));
+            }
             window.close();
         });
     }

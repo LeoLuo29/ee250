@@ -30,6 +30,8 @@ and `POS,...` lines (engineering prompt, section 5.3).
     markers in the views and the table's Status column use the same colors;
     hover the status for the last raw FTM status.
 - **Raw serial console**, which replaces `idf.py monitor` while the visualizer runs.
+- **Calibrate anchors…**: records the mobile at measured spots and fits each
+  anchor's range correction with `tools/calib.py` (see below).
 - **Logging** to `eval/logs/<timestamp>_<label>.csv` (one RNG/POS line per row,
   flushed every line), **screenshots** to `eval/screenshots/`, and **replay** of
   any log with pause, speed and a seek slider.
@@ -43,7 +45,8 @@ Homebrew (`brew install qt`):
 cd project/visual
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j8
-./build/ips_visual_tests          # unit tests (parser, config, transform, model)
+./build/ips_visual_tests          # unit tests (parser, config, transform, model, calibration)
+QT_QPA_PLATFORM=offscreen ./build/ips_visual_gui_tests   # calibration window end to end (runs tools/calib.py)
 ```
 
 If CMake can't find Qt, add `-DCMAKE_PREFIX_PATH=$(brew --prefix qt)`.
@@ -66,6 +69,8 @@ Useful options:
 | `--trail 30` | Trace length in seconds (also adjustable in the window) |
 | `--truth X,Y,Z` | Mark the ground-truth point (evaluation runs) |
 | `--log --label P3_h075` | Start logging immediately, with a label in the file name |
+| `--calibrate` | Open the calibration window at startup |
+| `--python PATH` | Python with NumPy for `tools/calib.py` (default `$IPS_PYTHON`, else `python3`) |
 
 **Only one program can open the serial port at a time.** Close `idf.py monitor`
 before starting the visualizer, and the other way round.
@@ -74,6 +79,31 @@ Auto-detect picks the first port whose USB vendor is Espressif (native USB),
 CP210x, CH34x or FTDI. Opening the port may reset the board once, the same as
 `idf.py monitor` does. If the board is unplugged, the app shows
 "disconnected" and reconnects by itself.
+
+## Calibrate the anchors
+
+FTM distances read a roughly constant amount too long on each board. The
+**Calibrate anchors…** button measures that and saves the correction
+(`d_true = a * d_meas + b_m`) into `config/anchors.json`:
+
+1. Measure every anchor's position into `config/anchors.json` first: the true
+   distances are computed from them.
+2. Start the visualizer from a terminal where the project's Python (with NumPy)
+   is active, or pass `--python`. Open **Calibrate anchors…**.
+3. Put the mobile still at a measured spot, enter its antenna x, y, z (a red
+   cross marks it in the views, next to the live position), and press
+   **Record spot**. It records 30 s of the mobile's clock and shows the good
+   ranges per anchor (≥ 20 each wanted). Repeat at 4–6 spots at clearly
+   different distances from the anchors.
+4. **Preview fit** runs `tools/calib.py` and shows its table; check that each
+   `a` is near 1 and `sigma after` is small, and read any notes.
+5. **Save to anchors.json** runs it with `--write`. Then set the printed
+   `sigma_r` in `idf.py menuconfig`, close the visualizer and rebuild + flash
+   the **mobile** (the anchors don't need reflashing).
+
+Spot files go to `eval/calib/<session>/spotN_x_y_z.csv` (raw RNG lines), so the
+fit can be re-run by hand with `python3 -m tools.calib @x,y,z=FILE ...`.
+Calibration also works on a replayed log.
 
 ## Code layout
 
@@ -87,7 +117,10 @@ CP210x, CH34x or FTDI. Opening the port may reset the board once, the same as
 | `src/planeview.*`, `src/zstripview.*` | Custom-painted views (QPainter) |
 | `src/mainwindow.*` | Window, side panel, console, logging, screenshots |
 | `src/main.cpp` | Command-line options |
+| `src/calibration.*` | Records calibration spots, builds the `tools/calib.py` command (no GUI) |
+| `src/calibrationdialog.*` | The calibration window; runs `tools/calib.py` as a separate process |
 | `tests/test_core.cpp` | Qt Test unit tests for the non-GUI core |
+| `tests/test_calibration_gui.cpp` | Calibration window end to end, offscreen, with the real `tools/calib.py` |
 
 `records`, `roomconfig`, `viewtransform` and `tracemodel` form the
 `ips_core` library, which uses only Qt Core and is shared by the app and the

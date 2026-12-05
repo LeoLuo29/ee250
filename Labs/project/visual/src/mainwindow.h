@@ -1,6 +1,7 @@
 // Main window: views, side panel, raw serial console, logging, replay controls.
 #pragma once
 
+#include "calibrationdialog.h"
 #include "planeview.h"
 #include "roomconfig.h"
 #include "sources.h"
@@ -41,6 +42,11 @@ public:
     void stopLogging();
     QString saveScreenshot(const QString &path = {});
 
+    // Where the calibration window finds tools/calib.py, the config and Python.
+    void setCalibrationSetup(CalibrationSetup setup) { m_calibSetup = std::move(setup); }
+    CalibrationDialog *openCalibration();
+    CalibrationDialog *calibrationDialog() const { return m_calib; }
+
 protected:
     void closeEvent(QCloseEvent *event) override;
 
@@ -55,6 +61,7 @@ private:
     QWidget *buildReplayControls(ReplaySource *replay);
     QWidget *buildConsole();
     void addMethodBox(const QString &method);
+    void setTruth(std::optional<Truth> truth);
 
     LineSource *m_source;
     RoomConfig m_room;
@@ -62,6 +69,9 @@ private:
     QSet<QString> m_enabled;
     QString m_logDir, m_screenshotDir;
     std::optional<Truth> m_truth;
+    std::optional<Truth> m_cmdTruth;   // --truth, restored when calibration closes
+    CalibrationSetup m_calibSetup;
+    CalibrationDialog *m_calib = nullptr;
     std::unique_ptr<QFile> m_log;
     quint64 m_frame = 0;
 

@@ -48,7 +48,8 @@ MainWindow::MainWindow(LineSource *source, RoomConfig room, double trailSeconds,
                        QString logDir, QString screenshotDir, std::optional<Truth> truth,
                        QWidget *parent)
     : QMainWindow(parent), m_source(source), m_room(std::move(room)), m_model(trailSeconds),
-      m_logDir(std::move(logDir)), m_screenshotDir(std::move(screenshotDir)), m_truth(truth) {
+      m_logDir(std::move(logDir)), m_screenshotDir(std::move(screenshotDir)), m_truth(truth),
+      m_cmdTruth(truth) {
     for (const QString &m : kKnownMethods) m_enabled.insert(m);
     setWindowTitle(QString("IPS visualizer - %1").arg(source->description()));
     resize(1400, 860);
@@ -181,6 +182,11 @@ QWidget *MainWindow::buildSidePanel() {
     buttons->addWidget(m_logBtn, 0, 1);
     buttons->addWidget(shotBtn, 1, 0);
     buttons->addWidget(m_consoleBtn, 1, 1);
+    auto *calibBtn = new QPushButton("Calibrate anchors…");
+    calibBtn->setToolTip("Record the mobile at measured spots and fit each anchor's "
+                         "range correction (tools/calib.py)");
+    connect(calibBtn, &QPushButton::clicked, this, [this] { openCalibration(); });
+    buttons->addWidget(calibBtn, 2, 0, 1, 2);
     lay->addLayout(buttons);
 
     if (auto *replay = qobject_cast<ReplaySource *>(m_source))
@@ -255,6 +261,7 @@ void MainWindow::onLine(const QString &raw) {
     const double now = hostNowSeconds();
     m_model.noteLine(line, now);
     const auto rec = parseLine(line);
+    if (m_calib) m_calib->addLine(line, rec);
     if (!rec) return;
     m_model.add(*rec, now);
     if (m_log) {
@@ -270,6 +277,34 @@ void MainWindow::onLine(const QString &raw) {
 void MainWindow::onStatus(const QString &text) {
     m_status->setText(text);
     statusBar()->showMessage(text);
+}
+
+// ---------------------------------------------------------------------------
+// calibration
+
+void MainWindow::setTruth(std::optional<Truth> truth) {
+    m_truth = truth;
+    m_topView->setTruth(truth);
+    m_sideView->setTruth(truth);
+    m_zStrip->setTruth(truth);
+}
+
+CalibrationDialog *MainWindow::openCalibration() {
+    if (!m_calib) {
+        m_calib = new CalibrationDialog(m_room, m_calibSetup, this);
+        // Mark the spot being entered in the views, to check it against the live fix.
+        connect(m_calib, &CalibrationDialog::positionChanged, this,
+                [this](double x, double y, double z) { setTruth(Truth{x, y, z}); });
+        connect(m_calib, &CalibrationDialog::closed, this, [this] { setTruth(m_cmdTruth); });
+        connect(m_calib, &CalibrationDialog::calibFinished, this, [this](bool ok, bool wrote) {
+            if (wrote) statusBar()->showMessage("calibration saved to anchors.json: reflash the mobile");
+            else if (!ok) statusBar()->showMessage("calibration fit failed: see the calibration window");
+        });
+    }
+    m_calib->show();
+    m_calib->raise();
+    m_calib->activateWindow();
+    return m_calib;
 }
 
 // ---------------------------------------------------------------------------

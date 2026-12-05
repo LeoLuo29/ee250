@@ -11,6 +11,8 @@ public:
     ZStripView(const TraceModel *model, const RoomConfig *room, const QSet<QString> *enabled,
                std::optional<Truth> truth, QWidget *parent = nullptr);
 
+    void setTruth(std::optional<Truth> truth) { m_truth = truth; update(); }
+
 protected:
     void paintEvent(QPaintEvent *event) override;
 
