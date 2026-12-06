@@ -453,7 +453,7 @@ static void pipeline_init(void)
             .cond_max = CONFIG_IPS_COND_MAX,
         },
         .median_len = CONFIG_IPS_MEDIAN_LEN,
-        .ema_alpha = CONFIG_IPS_EMA_ALPHA_PCT / 100.0,
+        .ema_tau_ms = CONFIG_IPS_EMA_TAU_MS,
         .stale_ms = CONFIG_IPS_STALE_MS,
         .sigma_r_m = CONFIG_IPS_SIGMA_R_CM / 100.0,
         .rssi_sigma_m = CONFIG_IPS_RSSI_SIGMA_CM / 100.0,
@@ -463,8 +463,7 @@ static void pipeline_init(void)
 #if CONFIG_IPS_TRACK_ENABLE
         .track = true,
         .tracker = {
-            .alpha = CONFIG_IPS_TRACK_ALPHA_PCT / 100.0,
-            .beta = CONFIG_IPS_TRACK_BETA_PCT / 100.0,
+            .tau_ms = CONFIG_IPS_TRACK_TAU_MS,
             .max_speed_mps = CONFIG_IPS_TRACK_MAX_SPEED_CMPS / 100.0,
             .reset_after_ms = CONFIG_IPS_TRACK_RESET_MS,
         },

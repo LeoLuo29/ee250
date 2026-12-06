@@ -24,7 +24,7 @@ from tools import gen_config
 from tools.ips_config import ConfigError, load_config, parse_config
 from tools.ips_ref import (FLAG_BAD_GEOMETRY, FLAG_FEW_ANCHORS, FLAG_NLOS_DROPPED,
                            FLAG_XY_CLAMPED, FLAG_Z_CLAMPED, AlphaBeta, MedianEma, Params,
-                           Pipeline, solve_3d, solve_fixedz, solve_robust)
+                           Pipeline, ema_weight, solve_3d, solve_fixedz, solve_robust)
 from tools.ips_serial import RangeRecord, format_record, parse_line
 
 PROJECT = Path(__file__).resolve().parent.parent
@@ -116,15 +116,30 @@ class FilterTest(unittest.TestCase):
     def test_median_rejects_a_single_outlier(self):
         f = MedianEma()
         for t, v in enumerate([2.0, 2.0, 2.0, 9.0, 2.0]):
-            out = f.add(v, t * 100, alpha=1.0, reset_after_ms=3000)
+            out = f.add(v, t * 100, tau_ms=0, reset_after_ms=3000)
         self.assertAlmostEqual(out, 2.0)
 
     def test_resets_after_gap(self):
         f = MedianEma()
-        f.add(5.0, 0, 0.4, 3000)
-        self.assertAlmostEqual(f.add(1.0, 10_000, 0.4, 3000), 1.0)
+        f.add(5.0, 0, 300, 3000)
+        self.assertAlmostEqual(f.add(1.0, 10_000, 300, 3000), 1.0)
         self.assertTrue(f.fresh(12_000, 3000))
         self.assertFalse(f.fresh(14_000, 3000))
+
+    def test_ema_smooths_by_time_not_by_sample_count(self):
+        # One second of samples at 14 Hz or at 4 Hz must forget the old value
+        # equally: the time constant is in ms, not per sample.
+        for dt in (70, 250):
+            f = MedianEma()
+            f.add(0.0, 0, 300, 5000, length=1)
+            for t in range(dt, 1000 + 1, dt):
+                out = f.add(1.0, t, 300, 5000, length=1)
+            with self.subTest(dt=dt):
+                expected = 1.0 - math.exp(-(1000 // dt) * dt / 300)
+                self.assertAlmostEqual(out, expected, places=9)
+                self.assertAlmostEqual(out, 1.0 - math.exp(-1000 / 300), delta=0.02)
+        self.assertEqual(ema_weight(100, 0), 1.0)
+        self.assertEqual(ema_weight(0, 300), 0.0)
 
 
 class PipelineTest(unittest.TestCase):
@@ -271,10 +286,10 @@ class CPipelineMatchesPythonTest(unittest.TestCase):
 
         p = params
         f = lambda v: repr(float(v))  # noqa: E731
-        inp = [" ".join(["CFG", str(p.median_len), f(p.ema_alpha), str(p.stale_ms),
+        inp = [" ".join(["CFG", str(p.median_len), f(p.ema_tau_ms), str(p.stale_ms),
                          f(p.sigma_r_m), f(p.rssi_sigma_m), f(p.z_assumed_m), str(p.max_iter),
                          f(p.cond_max), str(p.nlos_max_drop), f(p.nlos_resid_m),
-                         str(int(p.track)), f(p.track_alpha), f(p.track_beta),
+                         str(int(p.track)), f(p.track_tau_ms),
                          f(p.track_max_speed), str(p.track_reset_ms),
                          str(int("fixedz" in p.methods)), str(int("rssi" in p.methods)),
                          *(f(v) for v in self.cfg.size)]),
@@ -327,7 +342,7 @@ class LatencyFeatureTest(unittest.TestCase):
     def test_tracker_catches_up_with_steady_motion(self):
         # Fixes moving at 1 m/s along x: the alpha-beta tracker learns the
         # speed and ends up with (almost) no lag, unlike a plain EMA.
-        tr = AlphaBeta(alpha=0.35, beta=0.05, max_speed=2.5, reset_after_ms=2000)
+        tr = AlphaBeta(tau_ms=300, max_speed=2.5, reset_after_ms=2000)
         room = [5.0, 4.0, 2.7]
         ema = None
         for t in range(0, 4000, 100):
@@ -339,9 +354,59 @@ class LatencyFeatureTest(unittest.TestCase):
         self.assertAlmostEqual(tr.v[0], 1.0, delta=0.05)
 
     def test_tracker_restarts_after_gap(self):
-        tr = AlphaBeta(0.35, 0.05, 2.5, 2000)
+        tr = AlphaBeta(300, 2.5, 2000)
         tr.update([1.0, 1.0], 2, 0, [5, 4, 3])
         self.assertEqual(tr.update([4.0, 3.0], 2, 5000, [5, 4, 3]), [4.0, 3.0])
+
+    def test_tracker_smooths_by_time_not_by_update_count(self):
+        # A 1 m step seen at 14 Hz and at 4 Hz: after the same time, both
+        # trackers have followed it by about the same amount.
+        def after(dt_ms: int, seconds: float) -> float:
+            tr = AlphaBeta(1000, 2.5, 2000)
+            tr.update([1.0, 2.0], 2, 0, [5, 4, 3])
+            t = 0
+            while t + dt_ms <= seconds * 1000:
+                t += dt_ms
+                out = tr.update([2.0, 2.0], 2, t, [5, 4, 3])
+            return out[0]
+        for s in (0.5, 1.0, 2.0):
+            with self.subTest(seconds=s):
+                self.assertAlmostEqual(after(70, s), after(250, s), delta=0.12)
+        self.assertGreater(after(70, 2.0), 1.6)   # but it does get there
+
+    def test_same_timestamp_changes_nothing(self):
+        tr = AlphaBeta(1000, 2.5, 2000)
+        tr.update([1.0, 1.0], 2, 0, [5, 4, 3])
+        tr.update([1.5, 1.0], 2, 100, [5, 4, 3])
+        before = list(tr.x)
+        tr.update([4.0, 3.0], 2, 100, [5, 4, 3])
+        self.assertEqual(tr.x, before)
+
+    def test_new_defaults_steady_the_real_stationary_log(self):
+        # eval/calib/...spot1: the mobile sat still for 30 s at ~14 Hz. Sampled
+        # at 4 Hz (what the eye follows), the new 1 s tracker must jump far
+        # less than the old gains did (alpha 0.35 per update ~= tau 300 ms).
+        cfg = load_config(PROJECT / "config" / "anchors.json")
+        log = PROJECT / "eval" / "calib" / "20261204-172407" / "spot1_2.50_2.00_0.75.csv"
+        recs = [r for r in map(parse_line, log.read_text().splitlines())
+                if isinstance(r, RangeRecord)]
+
+        def jumps(params: Params) -> float:
+            pipe = Pipeline(cfg, dataclasses.replace(params, methods=("ftm3d",)))
+            t, xy = [], []
+            for r in recs:
+                pipe.add_range(r)
+                fix = pipe.solve(r.t_ms)[0]
+                if fix.x is not None:
+                    t.append(r.t_ms)
+                    xy.append((fix.x, fix.y))
+            t, xy = np.array(t), np.array(xy)
+            ticks = np.arange(t[0] + 1000, t[-1], 250)
+            shown = xy[np.searchsorted(t, ticks, side="right") - 1]
+            return float(np.sqrt(np.mean(np.sum(np.diff(shown, axis=0) ** 2, axis=1))))
+
+        old_like = dataclasses.replace(Params(), track_tau_ms=300, ema_tau_ms=280)
+        self.assertLess(jumps(Params()), 0.65 * jumps(old_like))
 
     def test_blocked_anchor_is_dropped(self):
         a = np.vstack([ANCHORS, [[2.5, 4.0, 1.3]]])            # 6 anchors

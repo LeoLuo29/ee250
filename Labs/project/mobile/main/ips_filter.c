@@ -6,6 +6,7 @@
  */
 #include "ips_filter.h"
 
+#include <math.h>
 #include <string.h>
 
 void ips_filter_reset(ips_filter_t *f)
@@ -28,8 +29,15 @@ static double median(const ips_filter_t *f)
     return (f->count % 2) ? v[mid] : 0.5 * (v[mid - 1] + v[mid]);
 }
 
+double ips_ema_weight(int64_t dt_ms, double tau_ms)
+{
+    if (tau_ms <= 0.0) return 1.0;
+    const double dt = dt_ms > 0 ? (double)dt_ms : 0.0;
+    return 1.0 - exp(-dt / tau_ms);
+}
+
 double ips_filter_add(ips_filter_t *f, double sample, int64_t t_ms, int len,
-                      double alpha, int64_t reset_after_ms)
+                      double tau_ms, int64_t reset_after_ms)
 {
     if (len < 1) len = 1;
     if (len > IPS_MEDIAN_MAX) len = IPS_MEDIAN_MAX;
@@ -41,7 +49,12 @@ double ips_filter_add(ips_filter_t *f, double sample, int64_t t_ms, int len,
     if (f->count < len) f->count++;
 
     const double med = median(f);
-    f->ema = f->has_value ? alpha * med + (1.0 - alpha) * f->ema : med;
+    if (f->has_value) {
+        const double w = ips_ema_weight(t_ms - f->last_ms, tau_ms);
+        f->ema = w * med + (1.0 - w) * f->ema;
+    } else {
+        f->ema = med;
+    }
     f->has_value = true;
     f->last_ms = t_ms;
     return f->ema;
@@ -66,6 +79,13 @@ static double clampd(double v, double lo, double hi)
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
+void ips_tracker_gains(int64_t dt_ms, double tau_ms, double *alpha, double *beta)
+{
+    const double theta = tau_ms > 0.0 ? exp(-(double)dt_ms / tau_ms) : 0.0;
+    *alpha = 1.0 - theta * theta;
+    *beta = (1.0 - theta) * (1.0 - theta);
+}
+
 void ips_tracker_update(ips_tracker_t *t, const ips_tracker_cfg_t *cfg,
                         const double meas[], int m, int64_t t_ms,
                         const double room[3], double out[])
@@ -82,20 +102,18 @@ void ips_tracker_update(ips_tracker_t *t, const ips_tracker_cfg_t *cfg,
         t->last_ms = t_ms;
         return;
     }
-    const double dt = (double)dt_ms / 1000.0;
-    for (int k = 0; k < m; k++) {
-        if (dt_ms > 0) {
+    if (dt_ms > 0) {   /* same timestamp twice: no time has passed, keep the estimate */
+        const double dt = (double)dt_ms / 1000.0;
+        double alpha, beta;
+        ips_tracker_gains(dt_ms, cfg->tau_ms, &alpha, &beta);
+        for (int k = 0; k < m; k++) {
             const double pred = t->x[k] + t->v[k] * dt;
             const double r = meas[k] - pred;
-            t->x[k] = pred + cfg->alpha * r;
-            t->v[k] = clampd(t->v[k] + (cfg->beta / dt) * r,
+            t->x[k] = clampd(pred + alpha * r, 0.0, room[k]);
+            t->v[k] = clampd(t->v[k] + (beta / dt) * r,
                              -cfg->max_speed_mps, cfg->max_speed_mps);
-        } else {
-            /* Same timestamp twice: no time to predict over, just blend. */
-            t->x[k] = t->x[k] + cfg->alpha * (meas[k] - t->x[k]);
         }
-        t->x[k] = clampd(t->x[k], 0.0, room[k]);
-        out[k] = t->x[k];
     }
+    for (int k = 0; k < m; k++) out[k] = t->x[k];
     t->last_ms = t_ms;
 }

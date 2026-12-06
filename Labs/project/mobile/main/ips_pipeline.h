@@ -29,7 +29,7 @@ extern "C" {
 typedef struct {
     ips_solver_cfg_t solver;
     int median_len;           /* per-anchor median window */
-    double ema_alpha;         /* per-anchor EMA weight */
+    double ema_tau_ms;        /* per-anchor EMA time constant (0 = none) */
     int64_t stale_ms;         /* anchors with older ranges are left out */
     double sigma_r_m;         /* FTM range error, for DOP */
     double rssi_sigma_m;      /* RSSI range error, for DOP */

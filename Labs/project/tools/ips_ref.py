@@ -47,13 +47,12 @@ class Params:
 
     solve_every_range: bool = True   # CONFIG_IPS_SOLVE_EVERY_RANGE
     median_len: int = 3              # CONFIG_IPS_MEDIAN_LEN
-    ema_alpha: float = 0.70          # CONFIG_IPS_EMA_ALPHA_PCT / 100
+    ema_tau_ms: int = 300            # CONFIG_IPS_EMA_TAU_MS
     stale_ms: int = 1500             # CONFIG_IPS_STALE_MS
     nlos_max_drop: int = 1           # CONFIG_IPS_NLOS_MAX_DROP
     nlos_resid_m: float = 0.50       # CONFIG_IPS_NLOS_RESIDUAL_CM / 100
     track: bool = True               # CONFIG_IPS_TRACK_ENABLE
-    track_alpha: float = 0.35        # CONFIG_IPS_TRACK_ALPHA_PCT / 100
-    track_beta: float = 0.05         # CONFIG_IPS_TRACK_BETA_PCT / 100
+    track_tau_ms: int = 1000         # CONFIG_IPS_TRACK_TAU_MS
     track_max_speed: float = 2.50    # CONFIG_IPS_TRACK_MAX_SPEED_CMPS / 100
     track_reset_ms: int = 2000       # CONFIG_IPS_TRACK_RESET_MS
     sigma_r_m: float = 1.00          # CONFIG_IPS_SIGMA_R_CM / 100
@@ -65,7 +64,9 @@ class Params:
 
 
 # The settings before the 2026-12-04 latency changes (for comparisons).
-PARAMS_BEFORE = Params(solve_every_range=False, median_len=5, ema_alpha=0.40,
+# Its EMA weight of 0.40 per sample, at one sample per anchor every ~1.05 s
+# (5 anchors x 210 ms), is a time constant of about 2 s.
+PARAMS_BEFORE = Params(solve_every_range=False, median_len=5, ema_tau_ms=2000,
                        stale_ms=3000, nlos_max_drop=0, track=False)
 
 
@@ -277,8 +278,19 @@ def rssi_to_dist(rssi_dbm: float, p0_dbm: float, n_exp: float) -> float:
 # Filters (mirror ips_filter.c)
 # ---------------------------------------------------------------------------
 
+def ema_weight(dt_ms: float, tau_ms: float) -> float:
+    """Weight of a new sample in an EMA with time constant tau_ms, dt_ms after
+    the previous one (mirrors ips_ema_weight). Defined in time, not per
+    sample, so the smoothing lasts the same number of seconds at any update
+    rate. tau_ms <= 0: no smoothing (weight 1)."""
+    if tau_ms <= 0:
+        return 1.0
+    return 1.0 - math.exp(-max(dt_ms, 0.0) / tau_ms)
+
+
 class MedianEma:
-    """Median of the last `length` samples, then an EMA; restarts after a long gap."""
+    """Median of the last `length` samples, then an EMA with time constant
+    tau_ms; restarts after a long gap."""
 
     def __init__(self) -> None:
         self.reset()
@@ -292,7 +304,7 @@ class MedianEma:
     def has_value(self) -> bool:
         return self.last_ms is not None
 
-    def add(self, sample: float, t_ms: int, alpha: float, reset_after_ms: int,
+    def add(self, sample: float, t_ms: int, tau_ms: float, reset_after_ms: int,
             length: int = 3) -> float:
         length = min(max(length, 1), MEDIAN_MAX)
         if self.last_ms is not None and t_ms - self.last_ms > reset_after_ms:
@@ -301,7 +313,11 @@ class MedianEma:
         if len(self.win) > length:
             self.win.pop(0)
         med = float(np.median(self.win))
-        self.ema = med if not self.has_value else alpha * med + (1.0 - alpha) * self.ema
+        if self.last_ms is None:
+            self.ema = med
+        else:
+            w = ema_weight(t_ms - self.last_ms, tau_ms)
+            self.ema = w * med + (1.0 - w) * self.ema
         self.last_ms = t_ms
         return self.ema
 
@@ -313,13 +329,23 @@ def _clampf(v: float, lo: float, hi: float) -> float:
     return lo if v < lo else (hi if v > hi else v)
 
 
+def tracker_gains(dt_ms: float, tau_ms: float) -> tuple[float, float]:
+    """Alpha and beta of a critically damped alpha-beta filter with time
+    constant tau_ms, for an update dt_ms after the last (mirrors
+    ips_tracker_gains): theta = exp(-dt/tau), alpha = 1 - theta^2,
+    beta = (1 - theta)^2. tau_ms <= 0: no smoothing (alpha = beta = 1)."""
+    theta = math.exp(-dt_ms / tau_ms) if tau_ms > 0 else 0.0
+    return 1.0 - theta * theta, (1.0 - theta) ** 2
+
+
 class AlphaBeta:
     """Alpha-beta position tracker (mirrors ips_tracker_update). Per axis:
     predict x + v*dt, then correct by the error r = meas - prediction:
-    x = pred + alpha*r, v = v + (beta/dt)*r. Restarts after a long gap."""
+    x = pred + alpha*r, v = v + (beta/dt)*r, with alpha and beta from the
+    time constant tau_ms and dt (tracker_gains). Restarts after a long gap."""
 
-    def __init__(self, alpha: float, beta: float, max_speed: float, reset_after_ms: int):
-        self.alpha, self.beta = alpha, beta
+    def __init__(self, tau_ms: float, max_speed: float, reset_after_ms: int):
+        self.tau_ms = tau_ms
         self.max_speed, self.reset_after_ms = max_speed, reset_after_ms
         self.has_value = False
         self.last_ms = 0
@@ -335,17 +361,15 @@ class AlphaBeta:
             self.has_value = True
             self.last_ms = t_ms
             return self.x[:m]
-        dt = dt_ms / 1000.0
-        for k in range(m):
-            if dt_ms > 0:
+        if dt_ms > 0:   # same timestamp twice: no time has passed, keep the estimate
+            dt = dt_ms / 1000.0
+            alpha, beta = tracker_gains(dt_ms, self.tau_ms)
+            for k in range(m):
                 pred = self.x[k] + self.v[k] * dt
                 r = float(meas[k]) - pred
-                self.x[k] = pred + self.alpha * r
-                self.v[k] = _clampf(self.v[k] + (self.beta / dt) * r,
+                self.x[k] = _clampf(pred + alpha * r, 0.0, float(room[k]))
+                self.v[k] = _clampf(self.v[k] + (beta / dt) * r,
                                     -self.max_speed, self.max_speed)
-            else:
-                self.x[k] = self.x[k] + self.alpha * (float(meas[k]) - self.x[k])
-            self.x[k] = _clampf(self.x[k], 0.0, float(room[k]))
         self.last_ms = t_ms
         return self.x[:m]
 
@@ -365,18 +389,17 @@ class Pipeline:
         self.dist = {a.id: MedianEma() for a in cfg.anchors}
         self.rssi = {a.id: MedianEma() for a in cfg.anchors}
         p = params
-        self.trackers = {m: AlphaBeta(p.track_alpha, p.track_beta, p.track_max_speed,
-                                      p.track_reset_ms)
+        self.trackers = {m: AlphaBeta(p.track_tau_ms, p.track_max_speed, p.track_reset_ms)
                          for m in ("ftm3d", "fixedz", "rssi")}
 
     def add_range(self, rec: RangeRecord) -> None:
         if rec.anchor not in self.dist or not rec.ok:
             return
         p = self.params
-        self.dist[rec.anchor].add(rec.dist_cm / 100.0, rec.t_ms, p.ema_alpha, p.stale_ms,
+        self.dist[rec.anchor].add(rec.dist_cm / 100.0, rec.t_ms, p.ema_tau_ms, p.stale_ms,
                                   p.median_len)
         if rec.rssi is not None:
-            self.rssi[rec.anchor].add(float(rec.rssi), rec.t_ms, p.ema_alpha, p.stale_ms,
+            self.rssi[rec.anchor].add(float(rec.rssi), rec.t_ms, p.ema_tau_ms, p.stale_ms,
                                       p.median_len)
 
     def _collect(self, filters: dict[int, MedianEma], t_ms: int, to_dist):

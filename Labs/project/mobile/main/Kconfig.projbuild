@@ -126,13 +126,16 @@ menu "IPS mobile"
                 3 still rejects a single wild reading, with about half the
                 lag of 5. 1 = no median.
 
-        config IPS_EMA_ALPHA_PCT
-            int "Per-anchor EMA weight of each new median (%)"
-            range 1 100
-            default 70
+        config IPS_EMA_TAU_MS
+            int "Per-anchor EMA time constant (ms, 0 = no EMA)"
+            range 0 10000
+            default 300
             help
-                Higher follows movement faster but is noisier. The position
-                tracker below does most of the smoothing now.
+                How long, in time, the smoothing of each anchor's distance
+                lasts. Set in ms rather than as a weight per sample, so it
+                means the same at any update rate. Lower follows movement
+                faster but is noisier. The position tracker below does most
+                of the smoothing.
 
         config IPS_STALE_MS
             int "Leave an anchor out of the solve if its last good range is older than (ms)"
@@ -165,21 +168,19 @@ menu "IPS mobile"
                 Keeps a position and velocity estimate per axis: smooth
                 while walking without trailing behind like a plain average.
 
-        config IPS_TRACK_ALPHA_PCT
-            int "Tracker position gain alpha (%)"
+        config IPS_TRACK_TAU_MS
+            int "Tracker time constant (ms)"
             depends on IPS_TRACK_ENABLE
-            range 1 100
-            default 35
+            range 0 10000
+            default 1000
             help
-                Higher = follows each new fix more closely (less smoothing).
-
-        config IPS_TRACK_BETA_PCT
-            int "Tracker velocity gain beta (%)"
-            depends on IPS_TRACK_ENABLE
-            range 0 100
-            default 5
-            help
-                Higher = picks up speed changes faster, but noisier velocity.
+                How long, in time, the position smoothing lasts. Higher =
+                steadier dot but slower to follow a turn or stop; lower =
+                more responsive but jumpier. Each update's alpha and beta
+                gains come from this and the time since the last update, so
+                the same value smooths the same at 4 Hz and at 14 Hz.
+                On the 2026-12-04 stationary log, 1000 ms halves the jumps
+                of the old fixed gains (alpha 35 %, ~300 ms at 14 Hz).
 
         config IPS_TRACK_MAX_SPEED_CMPS
             int "Tracker speed limit (cm/s)"

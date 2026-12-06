@@ -10,6 +10,12 @@
  *    jitter without trailing behind a moving mobile the way a plain average
  *    does (think: an EMA with a velocity term).
  *
+ * Both are set by a time constant in ms, not a weight per sample: each
+ * update's weight comes from the time since the last one. So the smoothing
+ * lasts the same number of seconds whether positions come at 4 Hz or 14 Hz.
+ * (With a fixed weight per sample, 3.5x more updates per second meant 3.5x
+ * less smoothing, which is why 14 Hz looked jumpier than 4 Hz.)
+ *
  * Written with AI assistance (Claude); reviewed and tested by the team.
  */
 #ifndef IPS_FILTER_H
@@ -36,22 +42,27 @@ typedef struct {
 void ips_filter_reset(ips_filter_t *f);
 
 /*
+ * Weight of a new sample in an EMA with time constant tau_ms, dt_ms after the
+ * previous one: 1 - exp(-dt / tau). tau_ms <= 0 means no smoothing (1).
+ */
+double ips_ema_weight(int64_t dt_ms, double tau_ms);
+
+/*
  * Adds one sample taken at t_ms and returns the new filtered value.
- * len is the median window (1..IPS_MEDIAN_MAX; 1 = no median), alpha the
- * EMA weight of the new median (0 < alpha <= 1). If the previous sample is
- * older than reset_after_ms, the filter starts over, so an anchor that comes
- * back after an outage isn't blended with stale data.
+ * len is the median window (1..IPS_MEDIAN_MAX; 1 = no median), tau_ms the
+ * EMA time constant (0 = no EMA). If the previous sample is older than
+ * reset_after_ms, the filter starts over, so an anchor that comes back after
+ * an outage isn't blended with stale data.
  */
 double ips_filter_add(ips_filter_t *f, double sample, int64_t t_ms, int len,
-                      double alpha, int64_t reset_after_ms);
+                      double tau_ms, int64_t reset_after_ms);
 
 /* True if the filter has a value no older than max_age_ms at now_ms. */
 bool ips_filter_fresh(const ips_filter_t *f, int64_t now_ms, int64_t max_age_ms);
 
 
 typedef struct {
-    double alpha;           /* position gain (0..1]: higher = follows faster, jitters more */
-    double beta;            /* velocity gain (0..1): higher = reacts faster to speed changes */
+    double tau_ms;          /* time constant: higher = smoother, but slower to follow */
     double max_speed_mps;   /* the velocity estimate is limited to +-this */
     int64_t reset_after_ms; /* a longer gap than this: start over from the next fix */
 } ips_tracker_cfg_t;
@@ -66,11 +77,19 @@ typedef struct {
 void ips_tracker_reset(ips_tracker_t *t);
 
 /*
+ * Gains of a critically damped alpha-beta filter with time constant tau_ms,
+ * for an update dt_ms after the last: theta = exp(-dt / tau),
+ * alpha = 1 - theta^2, beta = (1 - theta)^2. tau_ms <= 0: alpha = beta = 1.
+ */
+void ips_tracker_gains(int64_t dt_ms, double tau_ms, double *alpha, double *beta);
+
+/*
  * Feeds one solved position meas[0..m-1] (m = 2 for x, y or 3 for x, y, z)
  * taken at t_ms and writes the smoothed position to out[0..m-1]. Per axis:
  * predict x + v*dt, then correct by the error r = meas - prediction:
  *     x = x_pred + alpha * r,   v = v + (beta / dt) * r
- * The result is clamped to 0..room[k].
+ * with alpha, beta from ips_tracker_gains(dt). The result is clamped to
+ * 0..room[k]. A fix with the same timestamp as the last one changes nothing.
  */
 void ips_tracker_update(ips_tracker_t *t, const ips_tracker_cfg_t *cfg,
                         const double meas[], int m, int64_t t_ms,

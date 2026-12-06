@@ -7,9 +7,9 @@
  *            ../main/ips_solver.c ../main/ips_filter.c -lm
  *
  * stdin:
- *   CFG <median_len> <ema_alpha> <stale_ms> <sigma_r> <rssi_sigma> <z_assumed>
+ *   CFG <median_len> <ema_tau_ms> <stale_ms> <sigma_r> <rssi_sigma> <z_assumed>
  *       <max_iter> <cond_max> <nlos_max_drop> <nlos_resid> <track 0|1>
- *       <track_alpha> <track_beta> <track_max_speed> <track_reset_ms>
+ *       <track_tau_ms> <track_max_speed> <track_reset_ms>
  *       <fixedz 0|1> <rssi 0|1> <room_x> <room_y> <room_z>
  *   A <n>, then n lines: <id> <x> <y> <z> <cal_a> <cal_b_m> <rssi_p0> <rssi_n>
  *   then any number of:
@@ -32,12 +32,12 @@ int main(void)
     memset(&cfg, 0, sizeof(cfg));
     long long stale, reset;
     int track, fixedz, rssi;
-    if (scanf(" CFG %d %lf %lld %lf %lf %lf %d %lf %d %lf %d %lf %lf %lf %lld %d %d %lf %lf %lf",
-              &cfg.median_len, &cfg.ema_alpha, &stale, &cfg.sigma_r_m, &cfg.rssi_sigma_m,
+    if (scanf(" CFG %d %lf %lld %lf %lf %lf %d %lf %d %lf %d %lf %lf %lld %d %d %lf %lf %lf",
+              &cfg.median_len, &cfg.ema_tau_ms, &stale, &cfg.sigma_r_m, &cfg.rssi_sigma_m,
               &cfg.z_assumed_m, &cfg.solver.max_iter, &cfg.solver.cond_max,
-              &cfg.nlos_max_drop, &cfg.nlos_resid_m, &track, &cfg.tracker.alpha,
-              &cfg.tracker.beta, &cfg.tracker.max_speed_mps, &reset, &fixedz, &rssi,
-              &cfg.solver.room[0], &cfg.solver.room[1], &cfg.solver.room[2]) != 20) {
+              &cfg.nlos_max_drop, &cfg.nlos_resid_m, &track, &cfg.tracker.tau_ms,
+              &cfg.tracker.max_speed_mps, &reset, &fixedz, &rssi,
+              &cfg.solver.room[0], &cfg.solver.room[1], &cfg.solver.room[2]) != 19) {
         return 2;
     }
     cfg.stale_ms = stale;

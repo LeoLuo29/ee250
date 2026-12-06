@@ -17,10 +17,10 @@ scan channel 6 for "IPS_ANCHOR_<id>"  ->  look up (x, y, z) by id in config/anch
 ranging task (FreeRTOS)       one FTM session per anchor, round robin, never two at once
         |  queue (range_msg_t)
 position task (FreeRTOS)      prints RNG line, then after EVERY range (ips_pipeline.c):
-                              -> median of last 3 -> EMA, per anchor      (ips_filter.c)
+                              -> median of last 3 -> EMA (300 ms), per anchor (ips_filter.c)
                               -> calibration d = a * d_meas + b_m
                               -> solve + DOP, dropping a blocked anchor   (ips_solver.c)
-                              -> alpha-beta tracker on the position       (ips_filter.c)
+                              -> alpha-beta tracker (1 s) on the position (ips_filter.c)
                               -> prints POS lines (ftm3d, fixedz, rssi)
 ```
 
@@ -43,6 +43,11 @@ position task (FreeRTOS)      prints RNG line, then after EVERY range (ips_pipel
   estimating velocity, so it doesn't trail behind a walking mobile the way a
   plain average does. `sx, sy, sz`, the residual and `n` come from the raw
   solve; x, y, z are the tracked position.
+- **Smoothing is set in time, not per sample**: the EMA and the tracker each
+  take a time constant in ms, and each update's weight comes from the time
+  since the last one. So the same setting smooths over the same number of
+  seconds at 4 Hz or 14 Hz, and changing the frame count or the anchor count
+  doesn't silently change how smooth the position is.
 
 Only the position task prints, so RNG/POS lines never get mixed together.
 
@@ -62,10 +67,21 @@ EMA 70 %, stale after 1.5 s, blocked-anchor rejection, alpha-beta tracker.
 | | updates | horizontal error (median / p90) | lag |
 |---|---|---|---|
 | before | 0.8 Hz | 1.00 m / 1.61 m | 3.3 s |
-| now | 12.6 Hz | 0.42 m / 0.74 m | 0.85 s |
+| 2026-12-04 | 12.6 Hz | 0.42 m / 0.74 m | 0.85 s |
+| now (2026-12-06) | 12.6 Hz | 0.46 m / 0.88 m | 1.05 s |
 
-A sweep of the filter gains changed these by only ~2 cm and ~0.1 s, so the
-gains in the table come from the structural changes, not tuning.
+**2026-12-06: smoothing in time.** At 14 Hz the position looked random
+while 4 Hz looked smooth. The cause was the filter gains, not the radio:
+the tracker's alpha of 35 % applied *per update*, so 3.5x more updates per
+second meant 3.5x less smoothing (~0.3 s at 14 Hz, ~1 s at 4 Hz). Session
+timing in the logs was steady (68 ms median, no timeouts). The EMA and
+tracker now take time constants (300 ms, 1000 ms). On the stationary
+hardware log `eval/calib/20261204-172407/spot1_*.csv`, the position shown
+every 0.25 s jumps 0.36 m (RMS) instead of 0.66 m. That's about what solving
+once per round gave (0.31 m), but at ~14 updates/s. The cost in the
+simulated walk is ~0.2 s more lag and ~5 cm more median error. Lower
+`IPS_TRACK_TAU_MS` if it feels slow; raise it if it still jumps.
+Most of the remaining jitter is uncalibrated ranges (see Calibration).
 
 ## Files
 
@@ -136,10 +152,10 @@ The mobile prints one set of POS lines after every range.
 | WiFi driver FTM log lines | off | Turn on to debug FTM timing |
 | Update after every range | on | Off = once per round |
 | Median window | 3 | |
-| EMA weight | 70 % | Higher = follows faster, noisier |
+| EMA time constant | 300 ms | Lower = follows faster, noisier. 0 = off |
 | Stale after | 1500 ms | Older anchors are left out of the solve |
 | Blocked anchors to drop / residual threshold | 1 / 50 cm | 0 = off |
-| Tracker on / alpha / beta | on / 35 % / 5 % | Higher alpha = less smoothing |
+| Tracker on / time constant | on / 1000 ms | Lower = more responsive, jumpier |
 | Tracker speed limit / restart gap | 250 cm/s / 2000 ms | |
 | sigma_r (FTM) / RSSI sigma | 100 cm / 300 cm | **Replace with calibration results** |
 | Assumed height (fixedz) | 75 cm | **Set to the height you hold the mobile at** |
@@ -168,12 +184,26 @@ It prints each anchor's raw error and fit, and the `sigma_r` to put in
 menuconfig (`IPS_SIGMA_R_CM`). Without `--write` it only prints. For a
 single anchor with a tape measure instead: `0:1=a0_1m.csv 0:2=a0_2m.csv ...`.
 
+## Comparing runs (`tools/log_stats.py`)
+
+To tell a radio problem from a filtering problem, e.g. when one update rate
+looks worse than another, log ~30 s of each with the mobile held still and
+compare:
+
+```bash
+python3 -m tools.log_stats eval/logs/rate4hz.csv eval/logs/rate14hz.csv --at 2.5,2.0,0.75
+```
+
+Radio or timing trouble shows as long gaps between sessions, `timeout`s and
+a higher failure share. Filtering trouble shows as normal timing but a
+larger "shown position jump per 0.25 s".
+
 ## Testing without hardware
 
 From `project/`:
 
 ```bash
-python3 -m unittest discover -s tests -t . -v   # 29 tests, incl. C-vs-Python checks
+python3 -m unittest discover -s tests -t . -v   # 36 tests, incl. C-vs-Python checks
 python3 -m tools.sim_walk                       # writes eval/sample/synthetic_walk.csv
 python3 -m tools.sim_walk --compare             # old vs. new settings: error, rate, lag
 visual/build/ips_visual --replay eval/sample/synthetic_walk.csv

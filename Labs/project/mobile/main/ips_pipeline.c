@@ -25,9 +25,9 @@ void ips_pipeline_add_range(ips_pipeline_t *p, int idx, int64_t t_ms,
 {
     if (idx < 0 || idx >= p->n_anchors) return;
     const ips_pipeline_cfg_t *c = &p->cfg;
-    ips_filter_add(&p->dist[idx], dist_m, t_ms, c->median_len, c->ema_alpha, c->stale_ms);
+    ips_filter_add(&p->dist[idx], dist_m, t_ms, c->median_len, c->ema_tau_ms, c->stale_ms);
     if (has_rssi) {
-        ips_filter_add(&p->rssi[idx], rssi_dbm, t_ms, c->median_len, c->ema_alpha, c->stale_ms);
+        ips_filter_add(&p->rssi[idx], rssi_dbm, t_ms, c->median_len, c->ema_tau_ms, c->stale_ms);
     }
 }
 

@@ -5,6 +5,8 @@ Improvement Log:
 
 
 V1. 
+Original Scheduleing
+Observation of the Symptoms, and guess of the potential reasons:
 
 The symptoms are: 1Hz refresh rate, the system does reponds to movement but with insane amount of lag. when increased the refresh rate to 4Hz, it is much smoother and better. However, after you instructed me to configure the refreshrate again to 14 Hz, the system responds much more randomly. The hypothesis here is that, since the current system uses scheduling interval for each of the anchors, when refresh rate is too slow, there are enough time interval to avoid communication conflict and to calculate time elaped. However, when increased to 14 Hz, the scheduled interval is too small, so that there is a greate chance for one anchor to miss its interval, so that the repond time becomes a random probability of whether there is a communication conflict or not.
 
@@ -12,3 +14,34 @@ The symptoms are: 1Hz refresh rate, the system does reponds to movement but with
 
 
 
+
+
+Analysis (checked against the code and the 2026-12-04 calibration log):
+
+
+After changing from schedulingn to FTM request
+
+What is likely happening instead:
+1. The filters smooth per update, not per second. At 14 Hz the median/EMA/tracker cover only ~0.2 s instead of ~1-3 s, so noise that was averaged out before now reaches the screen. Replaying the stationary log: the dot wanders ~0.87 m within each second at 14 Hz vs ~0.11 m with the old once-per-round settings, while the overall spread is the same (~0.8 m x, ~1.4 m y).
+2. Each solve updates only one anchor's distance, so a single bad reading (some read 8-12 m) moves the dot right away.
+3. The raw ranges are poor: only ~5 of 8 frames are valid, and the stationary per-anchor spread is 0.3-2.4 m. 8 frames per session is also noisier than the old 16.
+4. Not calibrated yet: anchors.json is still the placeholder layout with a=1, b=0. Median fit error is 1.34 m, and the dropped "blocked" anchor changes from one solve to the next, causing jumps.
+
+Next steps: measure the anchor positions and run tools/calib.py; strengthen the smoothing (tracker alpha ~0.05-0.1, or make the filters time-based); try 16 frames; log at 4 Hz and 14 Hz to compare failure rates directly.
+
+
+
+
+V2.
+
+Changes made (2026-12-06):
+
+1. Smoothing is now set in time, not per update. The per-anchor EMA and the position tracker each take a time constant in ms (menuconfig: IPS_EMA_TAU_MS = 300, IPS_TRACK_TAU_MS = 1000, replacing EMA_ALPHA_PCT and TRACK_ALPHA/BETA_PCT). Each update's weight comes from the time since the last one, so 4 Hz and 14 Hz smooth over the same number of seconds. Firmware (ips_filter.c) and the Python mirror (tools/ips_ref.py) were changed together; the C-vs-Python tests still match.
+   Result on the real stationary log: the shown position jumps 0.36 m per 0.25 s instead of 0.66 m (once-per-round mode gave 0.31 m), while keeping ~14 updates/s. Cost in the simulated walk: lag 0.85 s -> 1.05 s, median error +4 cm. Tune IPS_TRACK_TAU_MS: lower if it feels slow, higher if it still jumps.
+2. New tool tools/log_stats.py: compares logs side by side (session gaps, timeouts, failure share, per-anchor spread, position jumps), to tell a radio problem from a filtering problem.
+
+Still to do on hardware:
+- Rebuild and flash the mobile (the anchors don't need it). Not yet built with ESP-IDF; only the PC tests ran.
+- Measure the anchor positions into config/anchors.json and run tools/calib.py. This is likely the biggest remaining source of jitter.
+- Optional: try 16 FTM frames (menuconfig) and compare with log_stats.
+- Log ~30 s held still at the old 4 Hz settings and at 14 Hz, and run tools/log_stats.py on both.
