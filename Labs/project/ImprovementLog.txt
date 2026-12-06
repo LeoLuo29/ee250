@@ -45,3 +45,10 @@ Still to do on hardware:
 - Measure the anchor positions into config/anchors.json and run tools/calib.py. This is likely the biggest remaining source of jitter.
 - Optional: try 16 FTM frames (menuconfig) and compare with log_stats.
 - Log ~30 s held still at the old 4 Hz settings and at 14 Hz, and run tools/log_stats.py on both.
+
+
+
+Node-to-node communication:
+
+The anchors and the mobile communicate wirelessly with IEEE 802.11mc Fine Timing Measurement: the anchor sends timestamped FTM frames, and the mobile acknowledges them and uses the four timestamps to compute distance. The mobile then sends distance and position records to the laptop over UART serial with a custom CSV line protocol.
+
