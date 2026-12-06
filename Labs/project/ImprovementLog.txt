@@ -1,0 +1,14 @@
+Improvement Log:
+
+
+
+
+
+V1. 
+
+The symptoms are: 1Hz refresh rate, the system does reponds to movement but with insane amount of lag. when increased the refresh rate to 4Hz, it is much smoother and better. However, after you instructed me to configure the refreshrate again to 14 Hz, the system responds much more randomly. The hypothesis here is that, since the current system uses scheduling interval for each of the anchors, when refresh rate is too slow, there are enough time interval to avoid communication conflict and to calculate time elaped. However, when increased to 14 Hz, the scheduled interval is too small, so that there is a greate chance for one anchor to miss its interval, so that the repond time becomes a random probability of whether there is a communication conflict or not.
+
+
+
+
+
