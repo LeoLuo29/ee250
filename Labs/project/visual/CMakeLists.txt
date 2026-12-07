@@ -16,6 +16,7 @@ add_library(ips_core STATIC
     src/roomconfig.h     src/roomconfig.cpp
     src/tracemodel.h     src/tracemodel.cpp
     src/calibration.h    src/calibration.cpp
+    src/survey.h         src/survey.cpp
     src/viewtransform.h)
 target_include_directories(ips_core PUBLIC src)
 target_link_libraries(ips_core PUBLIC Qt6::Core)
@@ -28,6 +29,7 @@ add_executable(ips_visual
     src/planeview.h      src/planeview.cpp
     src/zstripview.h     src/zstripview.cpp
     src/calibrationdialog.h src/calibrationdialog.cpp
+    src/anchorsetupdialog.h src/anchorsetupdialog.cpp
     src/mainwindow.h     src/mainwindow.cpp)
 target_compile_definitions(ips_visual PRIVATE IPS_PROJECT_ROOT="${IPS_PROJECT_ROOT}")
 target_link_libraries(ips_visual PRIVATE ips_core Qt6::Gui Qt6::Widgets Qt6::SerialPort)
@@ -47,3 +49,14 @@ target_link_libraries(ips_visual_gui_tests PRIVATE ips_core Qt6::Widgets Qt6::Te
 target_compile_definitions(ips_visual_gui_tests PRIVATE IPS_PROJECT_ROOT="${IPS_PROJECT_ROOT}")
 add_test(NAME ips_visual_gui_tests COMMAND ips_visual_gui_tests)
 set_tests_properties(ips_visual_gui_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+# The anchor setup window end to end (offscreen): manual save, and the automatic
+# survey on simulated recordings, running the real tools/survey.py.
+add_executable(ips_visual_setup_tests tests/test_anchor_setup_gui.cpp
+    src/calibrationdialog.h src/calibrationdialog.cpp
+    src/anchorsetupdialog.h src/anchorsetupdialog.cpp)
+target_include_directories(ips_visual_setup_tests PRIVATE src)
+target_link_libraries(ips_visual_setup_tests PRIVATE ips_core Qt6::Widgets Qt6::Test)
+target_compile_definitions(ips_visual_setup_tests PRIVATE IPS_PROJECT_ROOT="${IPS_PROJECT_ROOT}")
+add_test(NAME ips_visual_setup_tests COMMAND ips_visual_setup_tests)
+set_tests_properties(ips_visual_setup_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

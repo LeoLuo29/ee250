@@ -68,6 +68,59 @@ std::optional<RoomConfig> RoomConfig::fromJson(const QJsonObject &obj, QString *
     return cfg;
 }
 
+bool RoomConfig::save(const QString &path, const QHash<int, double> &offsets,
+                      QString *error) const {
+    auto failed = [error](const QString &msg) {
+        if (error) *error = msg;
+        return false;
+    };
+    if (anchors.isEmpty()) return failed("add at least one anchor");
+    if (anchors.size() > 8) return failed("at most 8 anchors (the mobile firmware's limit)");
+    for (const Anchor &a : anchors)
+        if (a.id < 0 || a.id > 7) return failed(QString("anchor id %1: ids must be 0..7").arg(a.id));
+
+    // Start from the existing file so its other fields survive.
+    QJsonObject root;
+    if (QFile in(path); in.exists()) {
+        if (!in.open(QIODevice::ReadOnly)) return failed(in.errorString());
+        QJsonParseError perr;
+        const QJsonDocument doc = QJsonDocument::fromJson(in.readAll(), &perr);
+        if (perr.error != QJsonParseError::NoError)
+            return failed(QString("invalid JSON in %1: %2").arg(path, perr.errorString()));
+        root = doc.object();
+    }
+    QHash<int, QJsonObject> old;
+    for (const QJsonValue &v : root.value("anchors").toArray()) {
+        const QJsonObject o = v.toObject();
+        old.insert(o.value("id").toInt(), o);
+    }
+
+    QList<Anchor> sorted = anchors;
+    std::sort(sorted.begin(), sorted.end(),
+              [](const Anchor &l, const Anchor &r) { return l.id < r.id; });
+    QJsonArray arr;
+    for (const Anchor &a : sorted) {
+        QJsonObject o = old.value(a.id);
+        o["id"] = a.id;
+        if (!o.contains("bssid")) o["bssid"] = a.bssid;
+        o["x"] = a.x;
+        o["y"] = a.y;
+        o["z"] = a.z;
+        if (offsets.contains(a.id))
+            o["cal"] = QJsonObject{{"a", 1.0}, {"b_m", -offsets.value(a.id)}};
+        arr.append(o);
+    }
+    root["room"] = QJsonObject{{"x", sizeX}, {"y", sizeY}, {"z", sizeZ}};
+    root["anchors"] = arr;
+    if (!fromJson(root, error)) return false;   // same checks as loading
+
+    QFile out(path);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
+        return failed(out.errorString());
+    out.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    return true;
+}
+
 std::optional<RoomConfig> RoomConfig::load(const QString &path, QString *error) {
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) return fail(error, f.errorString());

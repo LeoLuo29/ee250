@@ -63,3 +63,9 @@ Yellow trace, "FTM, integrated changes" (method "delta", 2026-12-06): instead of
 Simulation (0.4 m noise, 60 s): without range offsets it is worse than ftm3d (0.83 m vs 0.41 m median error); with 0.5-1.5 m uncalibrated offsets per anchor it is the best (0.85 m vs 1.17 m ftm3d, 1.79 m fixedz), and it lags less (0.3 s vs 0.9 s). Error did not grow over 2 minutes.
 
 V5b. Smoothing on the yellow trace's output: its own alpha-beta tracker, time constant IPS_DELTA_SMOOTH_MS = 1000 ms (0 = off). Only the displayed position is smoothed; the integrated sum underneath is unchanged, so smoothing never feeds back. Simulation: wobble per 0.25 s 0.23 m -> 0.14 m, lag 0.32 s -> 0.50 s, median error 0.85 m -> 0.88 m (a plain moving average smoothed a little more but doubled the lag). Reset also resets the smoothing, so yellow jumps straight back to the start. In predicted mode yellow now moves along its velocity like the other traces.
+
+
+
+Node-to-node communication:
+
+The anchors and the mobile communicate wirelessly with IEEE 802.11mc Fine Timing Measurement: the anchor sends timestamped FTM frames, and the mobile acknowledges them and uses the four timestamps to compute distance. The mobile then sends distance and position records to the laptop over UART serial with a custom CSV line protocol.

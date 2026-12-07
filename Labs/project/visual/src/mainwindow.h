@@ -1,6 +1,7 @@
 // Main window: views, side panel, raw serial console, logging, replay controls.
 #pragma once
 
+#include "anchorsetupdialog.h"
 #include "calibrationdialog.h"
 #include "planeview.h"
 #include "roomconfig.h"
@@ -46,6 +47,10 @@ public:
     void setCalibrationSetup(CalibrationSetup setup) { m_calibSetup = std::move(setup); }
     CalibrationDialog *openCalibration();
     CalibrationDialog *calibrationDialog() const { return m_calib; }
+    // Anchor positions: manual entry or automatic survey (same setup as calibration).
+    AnchorSetupDialog *openAnchorSetup();
+    AnchorSetupDialog *anchorSetupDialog() const { return m_anchorSetup; }
+    const RoomConfig &room() const { return m_room; }
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -75,6 +80,7 @@ private:
     std::optional<Truth> m_cmdTruth;   // --truth, restored when calibration closes
     CalibrationSetup m_calibSetup;
     CalibrationDialog *m_calib = nullptr;
+    AnchorSetupDialog *m_anchorSetup = nullptr;
     std::unique_ptr<QFile> m_log;
     quint64 m_frame = 0;
 

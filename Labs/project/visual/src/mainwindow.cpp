@@ -220,11 +220,16 @@ QWidget *MainWindow::buildSidePanel() {
     calibBtn->setToolTip("Record the mobile at measured spots and fit each anchor's "
                          "range correction (tools/calib.py)");
     connect(calibBtn, &QPushButton::clicked, this, [this] { openCalibration(); });
-    buttons->addWidget(calibBtn, 2, 0);
+    auto *setupBtn = new QPushButton("Anchor setup…");
+    setupBtn->setToolTip("Where the anchors are: type in measured positions, or measure them "
+                         "automatically with the mobile (tools/survey.py)");
+    connect(setupBtn, &QPushButton::clicked, this, [this] { openAnchorSetup(); });
+    buttons->addWidget(setupBtn, 2, 0);
+    buttons->addWidget(calibBtn, 2, 1);
     auto *minBtn = new QPushButton("Minimize window");
     minBtn->setToolTip("Minimize to the Dock (Cmd+M)");
     connect(minBtn, &QPushButton::clicked, this, &QWidget::showMinimized);
-    buttons->addWidget(minBtn, 2, 1);
+    buttons->addWidget(minBtn, 3, 0, 1, 2);
     lay->addLayout(buttons);
 
     if (auto *replay = qobject_cast<ReplaySource *>(m_source))
@@ -388,6 +393,7 @@ void MainWindow::onLine(const QString &raw) {
     }
     const auto rec = parseLine(line);
     if (m_calib) m_calib->addLine(line, rec);
+    if (m_anchorSetup) m_anchorSetup->addLine(line, rec);
     if (!rec) return;
     m_model.add(*rec, now);
     if (m_log) {
@@ -431,6 +437,30 @@ CalibrationDialog *MainWindow::openCalibration() {
     m_calib->raise();
     m_calib->activateWindow();
     return m_calib;
+}
+
+AnchorSetupDialog *MainWindow::openAnchorSetup() {
+    if (!m_anchorSetup) {
+        m_anchorSetup = new AnchorSetupDialog(m_room, m_calibSetup, this);
+        connect(m_anchorSetup, &AnchorSetupDialog::saved, this, [this](const RoomConfig &room) {
+            // The views hold a pointer to m_room, so the map redraws with the new layout.
+            m_room = room;
+            m_topView->update();
+            m_sideView->update();
+            m_zStrip->update();
+            updateTable();
+            // The calibration window copied the old anchor list: rebuild it next time.
+            if (m_calib && !m_calib->busy() && !m_calib->recorder().recording()) {
+                m_calib->deleteLater();
+                m_calib = nullptr;
+            }
+            statusBar()->showMessage("anchor positions saved to anchors.json: rebuild and flash the mobile");
+        });
+    }
+    m_anchorSetup->show();
+    m_anchorSetup->raise();
+    m_anchorSetup->activateWindow();
+    return m_anchorSetup;
 }
 
 // ---------------------------------------------------------------------------
