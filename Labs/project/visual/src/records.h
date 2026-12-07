@@ -10,6 +10,11 @@
 // Any other line (ESP_LOG output, the human-readable "POS  x= ..." line,
 // "#" comments in log files) is ignored: parseLine() returns std::nullopt.
 //
+// Output-rate control (mobile_main.c): the visualizer sends
+//   RATE,<4..40>    MODE,measured|predicted    DELTA,RESET    CFG?
+// and the mobile answers every one with its current settings:
+//   CFG,<rate_hz>,<measured|predicted>
+//
 // tools/ips_serial.py implements the same format for the Python scripts.
 #pragma once
 
@@ -21,7 +26,7 @@
 
 namespace ips {
 
-inline const QStringList kKnownMethods = {"ftm3d", "fixedz", "rssi"};
+inline const QStringList kKnownMethods = {"ftm3d", "fixedz", "rssi", "delta"};
 
 struct RangeRecord {
     qint64 tMs = 0;
@@ -50,6 +55,27 @@ struct PosRecord {
 };
 
 using Record = std::variant<RangeRecord, PosRecord>;
+
+inline constexpr int kRateMinHz = 4;
+inline constexpr int kRateMaxHz = 40;
+inline const QString kModeMeasured = QStringLiteral("measured");
+inline const QString kModePredicted = QStringLiteral("predicted");
+inline const QString kConfigQuery = QStringLiteral("CFG?");
+
+struct MobileConfig {
+    int rateHz = 0;
+    QString mode;   // kModeMeasured or kModePredicted
+    bool operator==(const MobileConfig &) const = default;
+};
+
+// "CFG,20,predicted" -> {20, "predicted"}; std::nullopt for anything else.
+std::optional<MobileConfig> parseConfigLine(const QString &raw);
+
+// Commands for the mobile (send each followed by a newline).
+QString rateCommand(int hz);
+QString modeCommand(const QString &mode);
+// Puts the delta method (the yellow trace) back at its start point.
+inline const QString kDeltaResetCommand = QStringLiteral("DELTA,RESET");
 
 // Strip ANSI color codes, NULs and surrounding whitespace / CR.
 QString cleanLine(const QString &raw);

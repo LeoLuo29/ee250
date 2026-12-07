@@ -37,8 +37,21 @@ FLAG_Z_CLAMPED = "Z_CLAMPED"
 FLAG_XY_CLAMPED = "XY_CLAMPED"
 FLAG_FEW_ANCHORS = "FEW_ANCHORS"
 FLAG_NLOS_DROPPED = "NLOS_DROPPED"
+FLAG_PREDICTED = "PREDICTED"
 _FLAG_ORDER = (FLAG_BAD_GEOMETRY, FLAG_Z_CLAMPED, FLAG_XY_CLAMPED, FLAG_FEW_ANCHORS,
-               FLAG_NLOS_DROPPED)
+               FLAG_NLOS_DROPPED, FLAG_PREDICTED)
+
+# Output rate control (mirrors mobile_main.c): RATE_MIN_HZ..RATE_MAX_HZ, set
+# at run time from the visualizer. Predictions never run further than
+# PREDICT_MAX_AHEAD_MS past the last solve.
+RATE_MIN_HZ = 4
+RATE_MAX_HZ = 40
+PREDICT_MAX_AHEAD_MS = 250
+# Delta method (mirrors ips_pipeline.c).
+DELTA_GN_ITERS = 3
+DELTA_RIDGE = 0.02
+MODE_MEASURED = "measured"
+MODE_PREDICTED = "predicted"
 
 
 @dataclass(frozen=True)
@@ -46,7 +59,8 @@ class Params:
     """Mirror of the mobile's menuconfig "IPS mobile" settings (same defaults)."""
 
     solve_every_range: bool = True   # CONFIG_IPS_SOLVE_EVERY_RANGE
-    solve_period_ms: int = 250       # CONFIG_IPS_SOLVE_PERIOD_MS (0 = after every range)
+    rate_hz: int = 14                # CONFIG_IPS_RATE_HZ (set at run time: RATE,<hz>)
+    mode: str = MODE_MEASURED        # CONFIG_IPS_MODE_* (set at run time: MODE,<mode>)
     median_len: int = 3              # CONFIG_IPS_MEDIAN_LEN
     ema_tau_ms: int = 300            # CONFIG_IPS_EMA_TAU_MS
     stale_ms: int = 1500             # CONFIG_IPS_STALE_MS
@@ -61,7 +75,11 @@ class Params:
     z_assumed_m: float = 0.75        # CONFIG_IPS_Z_ASSUMED_CM / 100
     max_iter: int = 10               # CONFIG_IPS_GN_MAX_ITER
     cond_max: float = 10000.0        # CONFIG_IPS_COND_MAX
-    methods: tuple[str, ...] = ("ftm3d", "fixedz", "rssi")
+    methods: tuple[str, ...] = ("ftm3d", "fixedz", "rssi", "delta")
+    # Where the delta method starts and resets to (CONFIG_IPS_DELTA_START_*_CM);
+    # None = room center at z_assumed_m.
+    delta_start: tuple[float, float, float] | None = None
+    delta_smooth_ms: int = 1000      # CONFIG_IPS_DELTA_SMOOTH_MS (0 = off)
 
 
 # The settings before the 2026-12-04 latency changes (for comparisons).
@@ -374,25 +392,33 @@ class AlphaBeta:
         self.last_ms = t_ms
         return self.x[:m]
 
+    def predict(self, m: int, t_ms: int, max_ahead_ms: int, room) -> list[float] | None:
+        """Mirrors ips_tracker_predict: x + v*dt, dt limited to 0..max_ahead_ms,
+        clamped to the room; None before the first fix. Changes nothing."""
+        if not self.has_value:
+            return None
+        ahead = min(max(t_ms - self.last_ms, 0), max_ahead_ms) / 1000.0
+        return [_clampf(self.x[k] + self.v[k] * ahead, 0.0, float(room[k])) for k in range(m)]
+
 
 class SolveClock:
-    """When to solve in per-range mode (mirrors solve_due() in mobile_main.c):
-    at most once per period_ms, on the first range at or after each due time.
-    Due times advance by exactly period_ms, so the average rate is 1/period
-    even though ranges arrive every ~70 ms. period_ms <= 0: every range."""
+    """Paces output to rate_hz (mirrors the clock in mobile_main.c): due() is
+    true at most once per period, on the first call at or after each due
+    time. Due times advance by one period (integer microseconds, as on the
+    board), so the average rate is rate_hz when calls come faster than that.
+    When they come slower (the radio is the limit), the next due time is
+    only half a period away, so every call is due: no update is skipped."""
 
-    def __init__(self, period_ms: int):
-        self.period_ms = period_ms
-        self.next_ms: int | None = None
+    def __init__(self, rate_hz: int):
+        self.period_us = 1_000_000 // rate_hz
+        self.next_us: int | None = None
 
     def due(self, t_ms: int) -> bool:
-        if self.period_ms <= 0:
-            return True
-        if self.next_ms is not None and t_ms < self.next_ms:
+        t_us = t_ms * 1000
+        if self.next_us is not None and t_us < self.next_us:
             return False
-        self.next_ms = (t_ms if self.next_ms is None else self.next_ms) + self.period_ms
-        if self.next_ms <= t_ms:          # fell behind (e.g. a scan): start again from now
-            self.next_ms = t_ms + self.period_ms
+        base = t_us if self.next_us is None else self.next_us
+        self.next_us = max(base + self.period_us, t_us + self.period_us // 2)
         return True
 
 
@@ -413,6 +439,88 @@ class Pipeline:
         p = params
         self.trackers = {m: AlphaBeta(p.track_tau_ms, p.track_max_speed, p.track_reset_ms)
                          for m in ("ftm3d", "fixedz", "rssi")}
+        self._last: list[tuple[str, Fix]] = []   # the last solve, for predict()
+        self.reset_delta()
+
+    # --- delta method (mirrors delta_step() in ips_pipeline.c) -----------------
+
+    def delta_start(self) -> np.ndarray:
+        if self.params.delta_start is not None:
+            return np.array(self.params.delta_start, float)
+        return np.array([self.room[0] / 2, self.room[1] / 2, self.params.z_assumed_m])
+
+    def reset_delta(self) -> None:
+        p = self.params
+        self.trackers["delta"] = AlphaBeta(p.delta_smooth_ms, p.track_max_speed,
+                                           p.track_reset_ms)   # jump back, don't glide
+        self._d_started = False
+        self._d_p = np.zeros(3)
+        self._d_ref_p = np.zeros(3)
+        self._d_ref: dict[int, tuple[float, int]] = {}   # anchor id -> (ref_d, ref_ms)
+
+    def _delta_rebase(self, t_ms: int) -> None:
+        self._d_ref_p = self._d_p.copy()
+        for a in self.cfg.anchors:
+            f = self.dist[a.id]
+            if f.fresh(t_ms, self.params.stale_ms):
+                self._d_ref[a.id] = (a.cal_a * f.ema, f.last_ms)
+
+    def _delta_step(self, t_ms: int) -> Fix:
+        if not self._d_started:
+            self._d_p = self.delta_start()
+            self._d_ref_p = self._d_p.copy()
+            self._d_started = True
+        pts, change, ref_r = [], [], []
+        all_newer = True
+        for a in self.cfg.anchors:
+            f = self.dist[a.id]
+            if not f.fresh(t_ms, self.params.stale_ms):
+                self._d_ref.pop(a.id, None)
+                continue
+            if a.id not in self._d_ref:
+                continue
+            ref_d, ref_ms = self._d_ref[a.id]
+            pts.append(a.pos)
+            change.append(a.cal_a * f.ema - ref_d)
+            ref_r.append(float(np.linalg.norm(self._d_ref_p - a.pos)))
+            if f.last_ms <= ref_ms:
+                all_newer = False
+        n = len(pts)
+        fix = Fix(n=n)
+        if n >= 3:
+            D = np.zeros(3)
+            for _ in range(DELTA_GN_ITERS):
+                q = self._d_ref_p + D
+                A = np.eye(3) * DELTA_RIDGE
+                g = DELTA_RIDGE * D.copy()
+                for j in range(n):
+                    v = q - pts[j]
+                    dist = float(np.linalg.norm(v))
+                    if dist < EPS:
+                        continue
+                    u = v / dist
+                    r = dist - ref_r[j] - change[j]
+                    g += u * r
+                    A += np.outer(u, u)
+                step = _solve(A, -g)
+                if step is None:
+                    break
+                D += step
+            q = self._d_ref_p + D
+            res = [float(np.linalg.norm(q - pts[j])) - ref_r[j] - change[j] for j in range(n)]
+            fix.residual_m = math.sqrt(sum(r * r for r in res) / n)
+            for k in range(3):
+                v = float(q[k])
+                if v < 0.0 or v > self.room[k]:
+                    v = 0.0 if v < 0.0 else float(self.room[k])
+                    fix.flags.add(FLAG_Z_CLAMPED if k == 2 else FLAG_XY_CLAMPED)
+                self._d_p[k] = v
+        else:
+            fix.flags.add(FLAG_FEW_ANCHORS)
+        fix.p = self._d_p.copy()
+        if all_newer or n < 3:
+            self._delta_rebase(t_ms)
+        return fix
 
     def add_range(self, rec: RangeRecord) -> None:
         if rec.anchor not in self.dist or not rec.ok:
@@ -437,8 +545,12 @@ class Pipeline:
             d.append(di)
         return np.array(pos).reshape(-1, 3), np.array(d)
 
+    def _tracked(self, method: str) -> bool:
+        """The delta method has its own smoothing time constant (mirrors tracked())."""
+        return self.params.delta_smooth_ms > 0 if method == "delta" else self.params.track
+
     def _track(self, method: str, three_d: bool, t_ms: int, fix: Fix) -> None:
-        if not self.params.track or np.isnan(fix.p[0]) or np.isnan(fix.p[1]):
+        if not self._tracked(method) or np.isnan(fix.p[0]) or np.isnan(fix.p[1]):
             return
         m = 3 if three_d and not np.isnan(fix.p[2]) else 2
         out = self.trackers[method].update(fix.p, m, t_ms, self.room)
@@ -448,16 +560,19 @@ class Pipeline:
     def solve(self, t_ms: int) -> list[PosRecord]:
         p = self.params
         out: list[PosRecord] = []
+        self._last: list[tuple[str, Fix]] = []
         pos, d = self._collect(self.dist, t_ms, lambda a, v: a.cal_a * v + a.cal_b_m)
         # ftm3d is always computed (the firmware always prints it).
         fix = solve_robust(True, self.room, pos, d, p.sigma_r_m, p.z_assumed_m,
                            p.max_iter, p.cond_max, p.nlos_max_drop, p.nlos_resid_m)
         self._track("ftm3d", True, t_ms, fix)
+        self._last.append(("ftm3d", fix))
         out.append(to_record(t_ms, "ftm3d", fix))
         if "fixedz" in p.methods:
             fix = solve_robust(False, self.room, pos, d, p.sigma_r_m, p.z_assumed_m,
                                p.max_iter, p.cond_max, p.nlos_max_drop, p.nlos_resid_m)
             self._track("fixedz", False, t_ms, fix)
+            self._last.append(("fixedz", fix))
             out.append(to_record(t_ms, "fixedz", fix))
         if "rssi" in p.methods:
             pos, d = self._collect(self.rssi, t_ms,
@@ -465,7 +580,32 @@ class Pipeline:
             fix = solve_3d(self.room, pos, d, p.rssi_sigma_m, p.z_assumed_m,
                            p.max_iter, p.cond_max)
             self._track("rssi", True, t_ms, fix)
+            self._last.append(("rssi", fix))
             out.append(to_record(t_ms, "rssi", fix))
+        if "delta" in p.methods:
+            fix = self._delta_step(t_ms)
+            self._track("delta", True, t_ms, fix)   # smooths the output only
+            self._last.append(("delta", fix))
+            out.append(to_record(t_ms, "delta", fix))
+        return out
+
+    def predict(self, t_ms: int, max_ahead_ms: int = PREDICT_MAX_AHEAD_MS,
+                stale: bool = False) -> list[PosRecord]:
+        """Mirrors ips_pipeline_predict: the last solve's outputs, moved to
+        where each tracker expects the mobile at t_ms. stale=True adds the
+        PREDICTED flag (no new range since the last output), as the board
+        does. Empty before the first solve."""
+        out: list[PosRecord] = []
+        for method, last in self._last:
+            fix = Fix(last.p.copy(), last.s, last.residual_m, last.n, set(last.flags))
+            if self._tracked(method) and not (np.isnan(fix.p[0]) or np.isnan(fix.p[1])):
+                m = 3 if method != "fixedz" and not np.isnan(fix.p[2]) else 2
+                pred = self.trackers[method].predict(m, t_ms, max_ahead_ms, self.room)
+                if pred is not None:
+                    fix.p[:m] = pred
+            if stale:
+                fix.flags.add(FLAG_PREDICTED)
+            out.append(to_record(t_ms, method, fix))
         return out
 
 

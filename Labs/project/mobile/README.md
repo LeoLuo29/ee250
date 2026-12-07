@@ -16,7 +16,7 @@ scan channel 6 for "IPS_ANCHOR_<id>"  ->  look up (x, y, z) by id in config/anch
         |
 ranging task (FreeRTOS)       one FTM session per anchor, round robin, never two at once
         |  queue (range_msg_t)
-position task (FreeRTOS)      prints RNG line, then every 250 ms (4 Hz)   (ips_pipeline.c):
+position task (FreeRTOS)      prints RNG line, then after EVERY range (ips_pipeline.c):
                               -> median of last 3 -> EMA (300 ms), per anchor (ips_filter.c)
                               -> calibration d = a * d_meas + b_m
                               -> solve + DOP, dropping a blocked anchor   (ips_solver.c)
@@ -31,6 +31,21 @@ position task (FreeRTOS)      prints RNG line, then every 250 ms (4 Hz)   (ips_p
   and y improve when z doesn't have to be estimated.
 - **rssi**: the same 3D solver, but on distances from the RSSI path-loss
   model. This is the baseline that FTM should beat.
+- **delta** (the yellow trace): never solves for the position directly. It
+  takes the CHANGE of each anchor's smoothed distance since a reference
+  point, solves that for a change of position (Gauss-Newton, lightly
+  damped), and adds the changes up from a start point (menuconfig
+  `IPS_DELTA_START_*`, default room center at the assumed height). A
+  constant offset per anchor cancels in the differences, so it needs no
+  calibration; but it only knows where it started, so errors stay in.
+  It starts over at every boot and on `DELTA,RESET` (visualizer "Reset
+  yellow"): press it with the mobile AT the start point. Its output is
+  smoothed by its own alpha-beta tracker (`IPS_DELTA_SMOOTH_MS`, default
+  1000 ms, 0 = off); the sum underneath is not, so smoothing never feeds
+  back into it. No uncertainty (`sx, sy, sz` empty). In simulation (0.4 m noise): 0.83 m
+  median error vs 0.41 m for ftm3d, but with uncalibrated per-anchor
+  offsets of 0.5-1.5 m it was the best of the three (0.85 m vs 1.17 m),
+  and it lags less (0.3 s vs 0.9 s).
 - **DOP** (dilution of precision): from the anchor geometry at the solution,
   predicts the 1-sigma error on each axis (`sx, sy, sz`).
 
@@ -82,14 +97,6 @@ once per round gave (0.31 m), but at ~14 updates/s. The cost in the
 simulated walk is ~0.2 s more lag and ~5 cm more median error. Lower
 `IPS_TRACK_TAU_MS` if it feels slow; raise it if it still jumps.
 Most of the remaining jitter is uncalibrated ranges (see Calibration).
-
-**2026-12-06 (later): back to 4 Hz.** Position updates are paced to every
-250 ms (`IPS_SOLVE_PERIOD_MS`). Ranging still runs at ~14 ranges/s and every
-range feeds the filters, so each update uses the newest data. In the
-simulated walk this matches 14 Hz (error 0.42 m / 0.72 m, lag 0.92 s); on
-the stationary log the shown position jumps 0.41 m vs 0.36 m. 16 frames,
-the other way to get ~4 Hz, was clearly worse (0.60 m / 1.06 m, lag 1.5 s)
-because each anchor then updates only about once a second.
 
 ## Files
 
@@ -143,9 +150,32 @@ POS,1841,rssi,...
 RNG status values: `ok`, `noresp`, `timeout`, `novalid`, `rejected`,
 `unsupported`, `fail`, `range_bad` (distance above the limit),
 `start_fail`, `stale_report`. POS flags: `BAD_GEOMETRY`, `Z_CLAMPED`,
-`XY_CLAMPED`, `FEW_ANCHORS`, `NLOS_DROPPED`. An empty field means unknown.
-The mobile prints one set of POS lines every 250 ms (4 Hz; menuconfig
-`IPS_SOLVE_PERIOD_MS`, 0 = after every range).
+`XY_CLAMPED`, `FEW_ANCHORS`, `NLOS_DROPPED`, `PREDICTED`. An empty field
+means unknown. How often POS lines come depends on the output rate and mode
+(next section).
+
+## Output rate and mode (set from the visualizer)
+
+The visualizer's **Mobile output rate** box sets the rate (4 to 40 Hz) and
+**Switch mode** toggles the mode. Over the USB port these are text commands
+(you can also type them in `idf.py monitor`):
+
+| Command | Effect |
+|---|---|
+| `RATE,<4..40>` | position updates per second |
+| `MODE,measured` | solve and print on new ranges, at most `<rate>`/s. The radio's ~14.6 ranges/s is the real limit, so above ~14 Hz every range is used |
+| `MODE,predicted` | print exactly `<rate>`/s on a timer. Every range still updates the tracker; between ranges the last fix is moved along the tracker's velocity (at most 250 ms ahead). Flag `PREDICTED` = no new range since the last line |
+| `DELTA,RESET` | put the delta method (yellow) back at its start point |
+| `CFG?` | just report |
+
+Every command is answered with `CFG,<rate_hz>,<measured|predicted>` (also
+printed at boot). The setting is kept in flash, so it survives a reboot;
+menuconfig's `IPS_RATE_HZ` / `IPS_MODE` are only the first-boot defaults.
+Predicted mode doesn't add information: it makes motion look smoother
+between real measurements, and its error is a few cm higher in simulation.
+
+The console runs on the board's native USB port only (not UART0): at
+115200 baud the UART couldn't keep up with 40 Hz output.
 
 ## Settings (menuconfig → "IPS mobile")
 
@@ -159,7 +189,8 @@ The mobile prints one set of POS lines every 250 ms (4 Hz; menuconfig
 | Drop anchor after N failures in a row | 3 | Re-found at the next scan |
 | Re-scan period while anchors are missing | 10 s | |
 | WiFi driver FTM log lines | off | Turn on to debug FTM timing |
-| Update as ranges come in / period | on / 250 ms (4 Hz) | 0 ms = after every range (~14 Hz). Off = once per round |
+| Update as ranges come in | on | Off = once per round (rate and mode then unused) |
+| Output rate / mode at first boot | 14 Hz / measured | Then set from the visualizer; kept in flash |
 | Median window | 3 | |
 | EMA time constant | 300 ms | Lower = follows faster, noisier. 0 = off |
 | Stale after | 1500 ms | Older anchors are left out of the solve |
@@ -212,7 +243,7 @@ larger "shown position jump per 0.25 s".
 From `project/`:
 
 ```bash
-python3 -m unittest discover -s tests -t . -v   # 37 tests, incl. C-vs-Python checks
+python3 -m unittest discover -s tests -t . -v   # 36 tests, incl. C-vs-Python checks
 python3 -m tools.sim_walk                       # writes eval/sample/synthetic_walk.csv
 python3 -m tools.sim_walk --compare             # old vs. new settings: error, rate, lag
 visual/build/ips_visual --replay eval/sample/synthetic_walk.csv

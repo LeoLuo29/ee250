@@ -152,7 +152,7 @@ class PipelineTest(unittest.TestCase):
                 d = np.linalg.norm(a.pos - p)
                 pipe.add_range(RangeRecord(t, a.id, round(d * 100), 0, -50, 16, "ok"))
         recs = pipe.solve(1000)
-        self.assertEqual([r.method for r in recs], ["ftm3d", "fixedz", "rssi"])
+        self.assertEqual([r.method for r in recs], ["ftm3d", "fixedz", "rssi", "delta"])
         self.assertAlmostEqual(recs[0].x, 2.0, places=2)
         for r in recs:
             self.assertEqual(parse_line(format_record(r)), r)
@@ -292,19 +292,25 @@ class CPipelineMatchesPythonTest(unittest.TestCase):
                          str(int(p.track)), f(p.track_tau_ms),
                          f(p.track_max_speed), str(p.track_reset_ms),
                          str(int("fixedz" in p.methods)), str(int("rssi" in p.methods)),
-                         *(f(v) for v in self.cfg.size)]),
+                         *(f(v) for v in self.cfg.size),
+                         str(int("delta" in p.methods)),
+                         *(f(v) for v in Pipeline(self.cfg, p).delta_start()),
+                         f(p.delta_smooth_ms)]),
                f"A {len(self.cfg.anchors)}"]
         inp += [" ".join([str(a.id), *(f(v) for v in (a.x, a.y, a.z, a.cal_a, a.cal_b_m,
                                                       a.rssi_p0_dbm, a.rssi_n))])
                 for a in self.cfg.anchors]
         index = {a.id: i for i, a in enumerate(self.cfg.anchors)}
+        predicted = p.mode == "predicted"
         for r in recs:
             if isinstance(r, RangeRecord):
                 if r.ok:   # the firmware only feeds ok ranges into the pipeline
                     inp.append(f"R {r.t_ms} {index[r.anchor]} {f(r.dist_cm / 100.0)} "
                                f"{int(r.rssi is not None)} {r.rssi if r.rssi is not None else 0}")
+                if predicted:   # predicted mode solves (silently) on every range
+                    inp.append(f"U {r.t_ms}")
             elif r.method == "ftm3d":
-                inp.append(f"S {r.t_ms}")
+                inp.append(f"P {r.t_ms} 250" if predicted else f"S {r.t_ms}")
         out = subprocess.run([str(self.exe)], input="\n".join(inp) + "\n",
                              capture_output=True, text=True, check=True).stdout.splitlines()
         return py, out
@@ -324,8 +330,10 @@ class CPipelineMatchesPythonTest(unittest.TestCase):
             # POS values are printed to 1 mm, so allow rounding plus 1 mm.
             np.testing.assert_allclose(c_vals[ok], py_vals[ok], atol=2e-3, rtol=0)
             self.assertEqual(int(fields[8]), rec.n_anchors)
+            # PREDICTED is added by the caller (mobile_main.c / sim_walk), not
+            # by the pipeline.
             self.assertEqual(set() if fields[9] == "-" else set(fields[9].split("|")),
-                             set(rec.flags))
+                             set(rec.flags) - {"PREDICTED"})
         return py
 
     def test_default_settings(self):
@@ -336,6 +344,15 @@ class CPipelineMatchesPythonTest(unittest.TestCase):
     def test_old_settings(self):
         from tools.ips_ref import PARAMS_BEFORE
         self.check(PARAMS_BEFORE, 3)
+
+    def test_measured_mode_paced(self):
+        py = self.check(Params(rate_hz=5), 4)
+        self.assertGreater(len(py), 0)
+
+    def test_predicted_mode_40hz(self):
+        py = self.check(Params(rate_hz=40, mode="predicted"), 5)
+        self.assertTrue(any("PREDICTED" in r.flags for r in py))
+        self.assertTrue(any("PREDICTED" not in r.flags for r in py))
 
 
 class LatencyFeatureTest(unittest.TestCase):
@@ -374,24 +391,52 @@ class LatencyFeatureTest(unittest.TestCase):
                 self.assertAlmostEqual(after(70, s), after(250, s), delta=0.12)
         self.assertGreater(after(70, 2.0), 1.6)   # but it does get there
 
-    def test_solve_clock_paces_to_4_hz(self):
-        # Ranges every ~70 ms, solves on a 250 ms clock: 4.0 per second on
-        # average, never two closer than a range apart, never a gap above
-        # period + one range.
+    def test_solve_clock(self):
         rng = np.random.default_rng(0)
-        clock, t, solves = SolveClock(250), 0, []
-        for _ in range(3000):
-            t += int(round(70 + rng.normal(0, 8)))
-            if clock.due(t):
-                solves.append(t)
-        gaps = np.diff(solves)
-        self.assertAlmostEqual(len(solves) / ((solves[-1] - solves[0]) / 1000), 4.0, delta=0.05)
-        self.assertLess(gaps.max(), 250 + 110)
-        # After a long stall (a scan), it restarts instead of bursting to catch up.
-        self.assertTrue(clock.due(t + 2000))
-        self.assertFalse(clock.due(t + 2070))
-        # 0 = after every range.
-        self.assertTrue(all(SolveClock(0).due(k) for k in range(5)))
+        for rate, expect in ((4, 4.0), (8, 8.0), (40, None)):
+            clock, t, ranges, solves = SolveClock(rate), 0, 0, []
+            for _ in range(4000):
+                t += int(round(68 + rng.normal(0, 8)))
+                ranges += 1
+                if clock.due(t):
+                    solves.append(t)
+            hz = len(solves) / ((solves[-1] - solves[0]) / 1000)
+            with self.subTest(rate=rate):
+                if expect is None:   # faster than the radio: every range is used
+                    self.assertEqual(len(solves), ranges)
+                else:
+                    self.assertAlmostEqual(hz, expect, delta=0.05)
+        # After a stall it doesn't burst to catch up: the next one waits.
+        clock = SolveClock(4)
+        self.assertTrue(clock.due(0))
+        self.assertTrue(clock.due(5000))
+        self.assertFalse(clock.due(5070))
+
+    def test_tracker_predict(self):
+        tr = AlphaBeta(1000, 2.5, 2000)
+        room = [5, 4, 3]
+        self.assertIsNone(tr.predict(2, 0, 250, room))
+        for t in range(0, 3000, 70):                   # steady 1 m/s along x
+            tr.update([1.0 + t / 1000, 2.0], 2, t, room)
+        last = tr.x[0]
+        self.assertAlmostEqual(tr.predict(2, tr.last_ms + 100, 250, room)[0],
+                               last + tr.v[0] * 0.1, places=9)
+        # Never further than max_ahead past the last fix, never outside the room.
+        self.assertEqual(tr.predict(2, tr.last_ms + 5000, 250, room),
+                         tr.predict(2, tr.last_ms + 250, 250, room))
+        self.assertEqual(tr.x[0], last)                # predict changes nothing
+
+    def test_predicted_mode_outputs_at_the_set_rate(self):
+        from tools.sim_walk import score, simulate
+        cfg = load_config(PROJECT / "config" / "anchors.json")
+        room = np.array(cfg.size)
+        for rate in (4, 20, 40):
+            p = dataclasses.replace(Params(rate_hz=rate, mode="predicted"), methods=("fixedz",))
+            _, tracks = simulate(cfg, p, 20, 6, 0.4, 0.15, 0.05, frames=8)
+            s = score(tracks["fixedz"], room, False)
+            with self.subTest(rate=rate):
+                self.assertAlmostEqual(s["rate_hz"], rate, delta=0.1)
+                self.assertLess(s["h_med"], 0.7)
 
     def test_same_timestamp_changes_nothing(self):
         tr = AlphaBeta(1000, 2.5, 2000)
@@ -427,6 +472,87 @@ class LatencyFeatureTest(unittest.TestCase):
         old_like = dataclasses.replace(Params(), track_tau_ms=300, ema_tau_ms=280)
         self.assertLess(jumps(Params()), 0.65 * jumps(old_like))
 
+    def _feed(self, pipe, cfg, path, offsets, t0=0, dt=70):
+        """Exact ranges (plus a constant offset per anchor) along path, one
+        anchor per range like the board; solves after every range."""
+        t, out = t0, None
+        for p in path:
+            for a in cfg.anchors:
+                t += dt
+                d = float(np.linalg.norm(a.pos - np.asarray(p))) + offsets.get(a.id, 0.0)
+                pipe.add_range(RangeRecord(t, a.id, d * 100, 0, -50, 8, "ok"))
+                out = {r.method: r for r in pipe.solve(t)}
+        return t, out
+
+    def test_delta_follows_motion_despite_range_offsets(self):
+        cfg = load_config(PROJECT / "config" / "anchors.json")
+        start = (2.5, 2.0, 0.75)
+        params = Params(delta_start=start, median_len=1, ema_tau_ms=0, delta_smooth_ms=0)
+        pipe = Pipeline(cfg, params)
+        offsets = {0: 0.8, 1: -0.6, 2: 1.2, 3: -1.0, 4: 0.5}   # uncalibrated boards
+        _, out = self._feed(pipe, cfg, [start] * 3, offsets)
+        self.assertAlmostEqual(out["delta"].x, 2.5, places=3)      # stays put
+        # Walk 1.5 m along x and 1 m along y in small steps.
+        path = [(2.5 + 1.5 * k / 40, 2.0 + 1.0 * k / 40, 0.75) for k in range(41)]
+        _, out = self._feed(pipe, cfg, path, offsets)
+        d = out["delta"]
+        self.assertLess(math.hypot(d.x - 4.0, d.y - 3.0), 0.05)
+        # The direct solve is thrown off by the same offsets.
+        f = out["ftm3d"]
+        self.assertGreater(math.hypot(f.x - 4.0, f.y - 3.0), 0.2)
+
+    def test_delta_reset_returns_to_start(self):
+        cfg = load_config(PROJECT / "config" / "anchors.json")
+        start = (1.0, 1.0, 0.75)
+        pipe = Pipeline(cfg, Params(delta_start=start, median_len=1, ema_tau_ms=0))   # smoothed
+        path = [(1.0 + k / 20, 1.0, 0.75) for k in range(21)]
+        t, out = self._feed(pipe, cfg, path + [(2.0, 1.0, 0.75)] * 30, {})   # then stand still
+        self.assertAlmostEqual(out["delta"].x, 2.0, delta=0.05)
+        pipe.reset_delta()
+        t, out = self._feed(pipe, cfg, [(2.0, 1.0, 0.75)], {}, t0=t)
+        self.assertEqual((out["delta"].x, out["delta"].y), (1.0, 1.0))
+        # The default start is the room center at the assumed height.
+        self.assertEqual(list(Pipeline(cfg, Params()).delta_start()), [2.5, 2.0, 0.75])
+
+    def test_delta_smoothing_is_on_the_output_only(self):
+        # Noisy ranges around a fixed spot: the smoothed output wobbles less,
+        # but the sum underneath is the same with or without smoothing.
+        cfg = load_config(PROJECT / "config" / "anchors.json")
+        rng = np.random.default_rng(3)
+        start = (2.5, 2.0, 0.75)
+        recs, t = [], 0
+        for _ in range(400):
+            for a in cfg.anchors:
+                t += 70
+                d = float(np.linalg.norm(a.pos - np.array(start))) + rng.normal(0, 0.3)
+                recs.append(RangeRecord(t, a.id, d * 100, 0, -50, 8, "ok"))
+        runs = {}
+        for smooth in (0, 1000):
+            pipe = Pipeline(cfg, Params(delta_start=start, delta_smooth_ms=smooth,
+                                        methods=("ftm3d", "delta")))
+            xs = []
+            for r in recs:
+                pipe.add_range(r)
+                xs.append(pipe.solve(r.t_ms)[1].x)
+            runs[smooth] = (np.array(xs[50:]), pipe._d_p.copy())
+        self.assertLess(np.std(np.diff(runs[1000][0])), 0.5 * np.std(np.diff(runs[0][0])))
+        np.testing.assert_array_equal(runs[0][1], runs[1000][1])
+
+    def test_delta_moves_on_in_predicted_mode(self):
+        cfg = load_config(PROJECT / "config" / "anchors.json")
+        pipe = Pipeline(cfg, Params(delta_start=(1.0, 1.0, 0.75), median_len=1, ema_tau_ms=0))
+        path = [(1.0 + k / 20, 1.0, 0.75) for k in range(21)]
+        t, out = self._feed(pipe, cfg, path, {})
+        later = {r.method: r for r in pipe.predict(t + 200, stale=True)}
+        self.assertGreater(later["delta"].x, out["delta"].x)   # along its velocity
+        self.assertIn("PREDICTED", later["delta"].flags)
+        # Without smoothing there is no velocity: it holds.
+        pipe = Pipeline(cfg, Params(delta_start=(1.0, 1.0, 0.75), median_len=1, ema_tau_ms=0,
+                                    delta_smooth_ms=0))
+        t, out = self._feed(pipe, cfg, path, {})
+        later = {r.method: r for r in pipe.predict(t + 200, stale=True)}
+        self.assertEqual(later["delta"].x, out["delta"].x)
+
     def test_blocked_anchor_is_dropped(self):
         a = np.vstack([ANCHORS, [[2.5, 4.0, 1.3]]])            # 6 anchors
         p = np.array([2.0, 1.5, 0.75])
@@ -456,7 +582,7 @@ class LatencyFeatureTest(unittest.TestCase):
         _, old = simulate(cfg, before, 30, 4, 0.5, 0.15, 0.05, frames=16, timeout_ms=2000)
         s_new, s_old = score(new["fixedz"], room, False), score(old["fixedz"], room, False)
         self.assertLess(s_new["lag_s"], s_old["lag_s"] / 2)
-        self.assertGreater(s_new["rate_hz"], 3 * s_old["rate_hz"])
+        self.assertGreater(s_new["rate_hz"], 5 * s_old["rate_hz"])
         self.assertLess(s_new["h_med"], s_old["h_med"])
 
 

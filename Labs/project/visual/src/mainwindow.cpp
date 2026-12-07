@@ -10,6 +10,11 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QFontDatabase>
+#include <QGuiApplication>
+#include <QKeySequence>
+#include <QScreen>
+#include <QScrollArea>
+#include <QShortcut>
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QHeaderView>
@@ -35,6 +40,9 @@ constexpr int kFrameMs = 33;          // ~30 fps redraw
 constexpr int kTableEvery = 6;        // anchor table at ~5 Hz
 constexpr int kStatusCol = 4;         // anchor table: link status
 constexpr int kConsoleLines = 3000;
+constexpr int kCfgQueryEvery = 30;
+constexpr int kWindowW = 1400, kWindowH = 860;   // preferred size, if the screen has room
+constexpr int kSidePanelW = 350;    // ask the mobile for its settings ~1x/s until it answers
 
 QString fmt(const std::optional<double> &v, int digits = 2) {
     return v ? QString::number(*v, 'f', digits) : QStringLiteral("  -  ");
@@ -52,7 +60,6 @@ MainWindow::MainWindow(LineSource *source, RoomConfig room, double trailSeconds,
       m_cmdTruth(truth) {
     for (const QString &m : kKnownMethods) m_enabled.insert(m);
     setWindowTitle(QString("IPS visualizer - %1").arg(source->description()));
-    resize(1400, 860);
 
     m_topView = new PlaneView(PlaneView::Plane::XY, &m_model, &m_room, &m_enabled, m_truth);
     m_sideView = new PlaneView(PlaneView::Plane::XZ, &m_model, &m_room, &m_enabled, m_truth);
@@ -72,7 +79,15 @@ MainWindow::MainWindow(LineSource *source, RoomConfig room, double trailSeconds,
 
     auto *upper = new QSplitter(Qt::Horizontal);
     upper->addWidget(views);
-    upper->addWidget(buildSidePanel());
+    // The side panel scrolls when the window is shorter than its contents,
+    // so the window never has to be taller than the screen.
+    auto *sideScroll = new QScrollArea;
+    sideScroll->setWidget(buildSidePanel());
+    sideScroll->setWidgetResizable(true);
+    sideScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    sideScroll->setFrameShape(QFrame::NoFrame);
+    sideScroll->setMinimumWidth(kSidePanelW);
+    upper->addWidget(sideScroll);
     upper->setStretchFactor(0, 4);
     upper->setStretchFactor(1, 1);
 
@@ -93,6 +108,20 @@ MainWindow::MainWindow(LineSource *source, RoomConfig room, double trailSeconds,
         });
     }
 
+    // Fit the screen we open on (minus the menu bar and Dock), centered.
+    const QScreen *scr = screen() ? screen() : QGuiApplication::primaryScreen();
+    if (scr) {
+        const QRect avail = scr->availableGeometry();
+        const int titleBar = 32;
+        resize(qMin(kWindowW, avail.width() - 20), qMin(kWindowH, avail.height() - titleBar - 10));
+        move(avail.x() + (avail.width() - width()) / 2,
+             avail.y() + qMax(0, (avail.height() - height() - titleBar) / 2));
+    } else {
+        resize(kWindowW, kWindowH);
+    }
+    auto *minimize = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_M), this);   // Cmd+M on macOS
+    connect(minimize, &QShortcut::activated, this, &QWidget::showMinimized);
+
     auto *timer = new QTimer(this);
     timer->setInterval(kFrameMs);
     connect(timer, &QTimer::timeout, this, &MainWindow::refresh);
@@ -106,7 +135,6 @@ MainWindow::~MainWindow() { stopLogging(); }
 
 QWidget *MainWindow::buildSidePanel() {
     auto *panel = new QWidget;
-    panel->setMinimumWidth(330);
     auto *lay = new QVBoxLayout(panel);
 
     m_status = new QLabel(m_source->description());
@@ -123,7 +151,12 @@ QWidget *MainWindow::buildSidePanel() {
     m_stationsLink->setWordWrap(true);
     connLay->addWidget(m_mobileLink);
     connLay->addWidget(m_stationsLink);
+    // Don't squeeze the link texts when the panel is short: the anchor table
+    // below scrolls instead.
+    connBox->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
     lay->addWidget(connBox);
+
+    if (qobject_cast<SerialSource *>(m_source)) lay->addWidget(buildRateControls());
 
     auto *methodsBox = new QGroupBox("Methods");
     m_methodsLayout = new QVBoxLayout(methodsBox);
@@ -134,6 +167,7 @@ QWidget *MainWindow::buildSidePanel() {
     m_readout = new QLabel;
     m_readout->setTextFormat(Qt::RichText);
     m_readout->setFont(mono);
+    m_readout->setWordWrap(true);   // long flag lists wrap instead of widening the panel
     lay->addWidget(m_readout);
     m_info = new QLabel;
     lay->addWidget(m_info);
@@ -186,12 +220,98 @@ QWidget *MainWindow::buildSidePanel() {
     calibBtn->setToolTip("Record the mobile at measured spots and fit each anchor's "
                          "range correction (tools/calib.py)");
     connect(calibBtn, &QPushButton::clicked, this, [this] { openCalibration(); });
-    buttons->addWidget(calibBtn, 2, 0, 1, 2);
+    buttons->addWidget(calibBtn, 2, 0);
+    auto *minBtn = new QPushButton("Minimize window");
+    minBtn->setToolTip("Minimize to the Dock (Cmd+M)");
+    connect(minBtn, &QPushButton::clicked, this, &QWidget::showMinimized);
+    buttons->addWidget(minBtn, 2, 1);
     lay->addLayout(buttons);
 
     if (auto *replay = qobject_cast<ReplaySource *>(m_source))
         lay->addWidget(buildReplayControls(replay));
     return panel;
+}
+
+QWidget *MainWindow::buildRateControls() {
+    auto *box = new QGroupBox("Mobile output");
+    box->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
+    auto *lay = new QVBoxLayout(box);
+    auto *row = new QHBoxLayout;
+    m_rateSpin = new QSpinBox;
+    m_rateSpin->setRange(kRateMinHz, kRateMaxHz);
+    m_rateSpin->setSuffix(" Hz");
+    m_rateSpin->setValue(14);
+    m_rateSpin->setToolTip(QString("Position updates per second, %1 to %2").arg(kRateMinHz).arg(kRateMaxHz));
+    m_rateApply = new QPushButton("Apply");
+    connect(m_rateApply, &QPushButton::clicked, this,
+            [this] { sendToMobile(rateCommand(m_rateSpin->value())); });
+    m_modeBtn = new QPushButton("Switch mode");
+    m_modeBtn->setToolTip("Measured: only real solves, so at most the radio's ~14 ranges/s.\n"
+                          "Predicted: exactly the set rate; between ranges the position is\n"
+                          "moved along the tracker's velocity (flag PREDICTED).");
+    connect(m_modeBtn, &QPushButton::clicked, this, [this] {
+        if (!m_mobileCfg) return;
+        sendToMobile(modeCommand(m_mobileCfg->mode == kModePredicted ? kModeMeasured
+                                                                       : kModePredicted));
+    });
+    row->addWidget(m_rateSpin, 1);
+    row->addWidget(m_rateApply);
+    row->addWidget(m_modeBtn);
+    lay->addLayout(row);
+    m_deltaResetBtn = new QPushButton("Reset yellow");
+    m_deltaResetBtn->setStyleSheet(QString("QPushButton { color: %1; font-weight: bold; }"
+                                           "QPushButton:disabled { color: #9ca3af; }")
+                                       .arg(style::methodColor("delta").darker(130).name()));
+    m_deltaResetBtn->setToolTip("Put the yellow trace (integrated changes) back at its start "
+                                "point.\nDo it with the mobile AT the start point "
+                                "(menuconfig IPS_DELTA_START_*, default: room center).");
+    connect(m_deltaResetBtn, &QPushButton::clicked, this, [this] {
+        sendToMobile(kDeltaResetCommand);
+        m_model.clearTrail("delta");
+    });
+    lay->addWidget(m_deltaResetBtn);
+    m_rateState = new QLabel;
+    m_rateState->setTextFormat(Qt::RichText);
+    m_rateState->setWordWrap(true);
+    lay->addWidget(m_rateState);
+    updateRateControls();
+    return box;
+}
+
+void MainWindow::sendToMobile(const QString &command) {
+    if (m_source->sendLine(command)) statusBar()->showMessage(QString("sent to mobile: %1").arg(command));
+    else statusBar()->showMessage("cannot send: the mobile is not connected");
+}
+
+void MainWindow::updateRateControls() {
+    if (!m_rateState) return;
+    const bool ready = m_source->connected() && m_mobileCfg.has_value();
+    m_rateSpin->setEnabled(ready);
+    m_rateApply->setEnabled(ready);
+    m_modeBtn->setEnabled(ready);
+    m_deltaResetBtn->setEnabled(ready);
+    if (!m_source->connected()) {
+        m_rateState->setText("<span style='color:#64748b'>Connect the mobile to change its rate.</span>");
+        return;
+    }
+    if (!m_mobileCfg) {
+        m_rateState->setText("<span style='color:#64748b'>Asking the mobile for its settings... "
+                             "(needs the mobile firmware with rate control)</span>");
+        return;
+    }
+    const bool predicted = m_mobileCfg->mode == kModePredicted;
+    m_modeBtn->setToolTip(QString("Switch to %1 mode.\n\n"
+                                  "Measured: only real solves, so at most the radio's ~14 ranges/s.\n"
+                                  "Predicted: exactly the set rate; between ranges the position is\n"
+                                  "moved along the tracker's velocity (flag PREDICTED).")
+                              .arg(predicted ? kModeMeasured : kModePredicted));
+    const QString what = predicted
+        ? QString("exactly %1 updates/s; between ranges the position is moved along its "
+                  "velocity (flag PREDICTED).").arg(m_mobileCfg->rateHz)
+        : QString("real solves only, at most %1/s and never faster than the radio "
+                  "(~14 ranges/s).").arg(m_mobileCfg->rateHz);
+    m_rateState->setText(QString("<b>Mobile: %1 Hz, %2</b><br><span style='color:#64748b'>%3</span>")
+                             .arg(m_mobileCfg->rateHz).arg(m_mobileCfg->mode, what));
 }
 
 QWidget *MainWindow::buildReplayControls(ReplaySource *replay) {
@@ -260,6 +380,12 @@ void MainWindow::onLine(const QString &raw) {
     if (!m_consolePause->isChecked()) m_console->appendPlainText(line);
     const double now = hostNowSeconds();
     m_model.noteLine(line, now);
+    if (const auto cfg = parseConfigLine(line)) {
+        m_mobileCfg = cfg;
+        if (m_rateSpin) m_rateSpin->setValue(cfg->rateHz);
+        updateRateControls();
+        return;
+    }
     const auto rec = parseLine(line);
     if (m_calib) m_calib->addLine(line, rec);
     if (!rec) return;
@@ -367,6 +493,10 @@ QString MainWindow::saveScreenshot(const QString &path) {
 void MainWindow::refresh() {
     ++m_frame;
     m_model.setSourceConnected(m_source->connected());
+    if (m_rateState) {
+        if (!m_source->connected()) m_mobileCfg.reset();   // may be another board next time
+        else if (!m_mobileCfg && m_frame % kCfgQueryEvery == 1) m_source->sendLine(kConfigQuery);
+    }
     m_topView->update();
     m_sideView->update();
     m_zStrip->update();
@@ -374,6 +504,7 @@ void MainWindow::refresh() {
     if (m_frame % kTableEvery == 0) {
         updateTable();
         updateConnections();
+        updateRateControls();
     }
 }
 
@@ -442,14 +573,16 @@ void MainWindow::updateReadout() {
     for (const QString &m : m_model.methods()) {
         const auto p = m_model.latest(m);
         if (!p) continue;
-        rows += QString("<tr><td style='color:%1'><b>%2</b></td><td>x %3 ±%4</td></tr>"
-                        "<tr><td></td><td>y %5 ±%6</td></tr>"
-                        "<tr><td></td><td>z %7 ±%8</td></tr>")
-                    .arg(style::methodColor(m).name(), style::methodLabel(m), fmt(p->x),
-                         fmt(p->sx, 1), fmt(p->y), fmt(p->sy, 1), fmt(p->z), fmt(p->sz, 1));
-        rows += QString("<tr><td></td><td style='color:#64748b'>n=%1 res=%2 %3</td></tr>")
-                    .arg(p->nAnchors ? QString::number(*p->nAnchors) : QString("-"),
-                         fmt(p->residualM), p->flags.isEmpty() ? QStringLiteral("ok") : p->flags.join(", "));
+        // Two lines per method: name + fit quality, then x/y/z (± 1 sigma).
+        rows += QString("<tr><td><b style='color:%1'>%2</b> "
+                        "<span style='color:#64748b'>n=%3 res=%4 %5</span></td></tr>")
+                    .arg(style::methodColor(m).name(), style::methodLabel(m),
+                         p->nAnchors ? QString::number(*p->nAnchors) : QString("-"),
+                         fmt(p->residualM),
+                         p->flags.isEmpty() ? QStringLiteral("ok") : p->flags.join(", "));
+        rows += QString("<tr><td>x %1±%2 y %3±%4 z %5±%6</td></tr>")
+                    .arg(fmt(p->x), fmt(p->sx, 1), fmt(p->y), fmt(p->sy, 1), fmt(p->z),
+                         fmt(p->sz, 1));
     }
     m_readout->setText(rows.isEmpty() ? "<i>waiting for POS lines...</i>"
                                       : "<table cellspacing=2>" + rows + "</table>");

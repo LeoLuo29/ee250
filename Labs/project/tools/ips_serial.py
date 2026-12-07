@@ -23,7 +23,7 @@ import math
 import re
 from dataclasses import dataclass
 
-KNOWN_METHODS: tuple[str, ...] = ("ftm3d", "fixedz", "rssi")
+KNOWN_METHODS: tuple[str, ...] = ("ftm3d", "fixedz", "rssi", "delta")
 
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _RNG_FIELDS = 8

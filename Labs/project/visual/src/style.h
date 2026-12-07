@@ -12,6 +12,7 @@ inline QColor methodColor(const QString &method) {
     if (method == "ftm3d") return QColor("#2563eb");    // blue: primary
     if (method == "fixedz") return QColor("#16a34a");   // green
     if (method == "rssi") return QColor("#ea580c");     // orange: baseline
+    if (method == "delta") return QColor("#eab308");    // yellow: integrated changes
     static const char *extra[] = {"#9333ea", "#db2777", "#0891b2", "#a16207"};
     int sum = 0;
     for (QChar c : method) sum += c.unicode();
@@ -22,6 +23,7 @@ inline QString methodLabel(const QString &method) {
     if (method == "ftm3d") return "FTM 3D";
     if (method == "fixedz") return "FTM, fixed z";
     if (method == "rssi") return "RSSI baseline";
+    if (method == "delta") return "FTM, integrated changes";
     return method;
 }
 

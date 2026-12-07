@@ -29,7 +29,19 @@ and `POS,...` lines (engineering prompt, section 5.3).
     *unknown* (grey, while the mobile isn't sending data). The anchor
     markers in the views and the table's Status column use the same colors;
     hover the status for the last raw FTM status.
+- **Yellow trace, "FTM, integrated changes"** (method `delta`): the mobile
+  adds up position changes from the changes of the smoothed distances,
+  starting at a start point. **Reset yellow** puts it back there (do it
+  with the mobile at the start point); it also restarts at every boot.
+- **Mobile output** (live serial only): a 4–40 Hz box with **Apply**,
+  and **Switch mode** between *measured* (real solves only, at most the
+  radio's ~14 ranges/s) and *predicted* (exactly the set rate, filling in
+  between ranges). Shows what the mobile reports back (`CFG` line). Needs
+  the mobile firmware with rate control (2026-12-06 or later).
 - **Raw serial console**, which replaces `idf.py monitor` while the visualizer runs.
+- **Fits the screen**: the window opens at most 1400 x 860, smaller if the
+  screen is; the side panel scrolls when it doesn't fit. **Minimize window**
+  button, or Cmd+M.
 - **Calibrate anchors…**: records the mobile at measured spots and fits each
   anchor's range correction with `tools/calib.py` (see below).
 - **Logging** to `eval/logs/<timestamp>_<label>.csv` (one RNG/POS line per row,

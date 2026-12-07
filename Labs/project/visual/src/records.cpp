@@ -97,6 +97,23 @@ std::optional<Record> parseLine(const QString &raw) {
     return std::nullopt;
 }
 
+std::optional<MobileConfig> parseConfigLine(const QString &raw) {
+    const QString line = cleanLine(raw);
+    if (!line.startsWith(QLatin1String("CFG,"))) return std::nullopt;
+    const QStringList p = line.split(',');
+    if (p.size() != 3) return std::nullopt;
+    bool ok = false;
+    const int hz = p[1].trimmed().toInt(&ok);
+    const QString mode = p[2].trimmed().toLower();
+    if (!ok || hz < kRateMinHz || hz > kRateMaxHz) return std::nullopt;
+    if (mode != kModeMeasured && mode != kModePredicted) return std::nullopt;
+    return MobileConfig{hz, mode};
+}
+
+QString rateCommand(int hz) { return QStringLiteral("RATE,%1").arg(hz); }
+
+QString modeCommand(const QString &mode) { return QStringLiteral("MODE,%1").arg(mode); }
+
 QString formatRecord(const Record &rec) {
     if (const auto *r = std::get_if<RangeRecord>(&rec)) {
         return QStringLiteral("RNG,%1,%2,%3,%4,%5,%6,%7")

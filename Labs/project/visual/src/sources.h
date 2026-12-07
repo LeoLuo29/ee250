@@ -24,6 +24,9 @@ public:
     virtual void start() = 0;
     virtual void stop() {}
     virtual bool connected() const = 0;   // serial port open / log loaded
+    // Sends one line (a newline is added) to the board; false if this source
+    // can't send (a replay) or isn't connected.
+    virtual bool sendLine(const QString &line) { Q_UNUSED(line); return false; }
     QString description() const { return m_description; }
 
 signals:
@@ -43,6 +46,7 @@ public:
     void start() override;
     void stop() override;
     bool connected() const override { return m_serial.isOpen(); }
+    bool sendLine(const QString &line) override;
     QString openPort() const { return m_serial.isOpen() ? m_serial.portName() : QString(); }
 
     // Ports worth showing (on macOS, /dev/cu.* only; /dev/tty.* blocks on open).

@@ -35,6 +35,8 @@ enum {
     IPS_FLAG_XY_CLAMPED   = 1u << 2, /* solution wanted x or y outside the room */
     IPS_FLAG_FEW_ANCHORS  = 1u << 3, /* not enough fresh anchors to solve */
     IPS_FLAG_NLOS_DROPPED = 1u << 4, /* an anchor that disagreed was left out */
+    IPS_FLAG_PREDICTED    = 1u << 5, /* predicted mode: no new range since the last
+                                        output, position moved along the velocity */
 };
 
 /* Return codes. */
@@ -98,6 +100,10 @@ ips_status_t ips_solve_robust(const ips_solver_cfg_t *cfg, int three_d, int n,
 
 /* Log-distance path loss: d = 1 m * 10^((p0 - rssi) / (10 n)). */
 double ips_rssi_to_dist(double rssi_dbm, double p0_dbm, double n_exp);
+
+/* Solves the 3x3 system A x = b (Gaussian elimination, partial pivoting).
+ * Returns -1 if A is singular. */
+int ips_linsolve3(const double A[3][3], const double b[3], double x[3]);
 
 /* Writes flags as "BAD_GEOMETRY|Z_CLAMPED" ("" when none). */
 void ips_flags_str(uint32_t flags, char *buf, size_t len);

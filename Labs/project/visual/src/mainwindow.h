@@ -61,6 +61,9 @@ private:
     QWidget *buildReplayControls(ReplaySource *replay);
     QWidget *buildConsole();
     void addMethodBox(const QString &method);
+    QWidget *buildRateControls();
+    void updateRateControls();
+    void sendToMobile(const QString &command);
     void setTruth(std::optional<Truth> truth);
 
     LineSource *m_source;
@@ -93,6 +96,14 @@ private:
     QPlainTextEdit *m_console = nullptr;
     QCheckBox *m_consolePause = nullptr;
     QSlider *m_slider = nullptr;
+
+    // Output-rate controls (live serial only).
+    std::optional<MobileConfig> m_mobileCfg;   // from the mobile's last CFG line
+    QSpinBox *m_rateSpin = nullptr;
+    QPushButton *m_rateApply = nullptr;
+    QPushButton *m_modeBtn = nullptr;
+    QPushButton *m_deltaResetBtn = nullptr;
+    QLabel *m_rateState = nullptr;
 };
 
 }  // namespace ips

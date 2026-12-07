@@ -6,5 +6,9 @@ CONFIG_IDF_TARGET="esp32s3"
 CONFIG_ESP_WIFI_FTM_ENABLE=y
 CONFIG_ESP_WIFI_FTM_INITIATOR_SUPPORT=y
 
-# Serial runs at 115200 (what the visualizer expects by default).
-CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+# Console on the board's native USB port (USB-Serial/JTAG), the one the
+# visualizer uses. Not on UART0 as well: at 115200 baud the UART can't keep
+# up with 40 Hz output and would stall the position task. The mobile also
+# reads the visualizer's rate commands from this port.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y

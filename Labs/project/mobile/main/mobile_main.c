@@ -10,9 +10,18 @@
  *      the two boards' clocks don't need to agree;
  *   3. position task: after every range, runs the pipeline (ips_pipeline.c):
  *      per-anchor median + EMA, calibration, solve with blocked-anchor
- *      rejection, alpha-beta tracker; prints the result.
+ *      rejection, alpha-beta tracker; prints the result at the output rate:
+ *        measured  : solve and print on new ranges, at most <rate> times/s
+ *                    (the radio's ~14.6 ranges/s is the real upper limit);
+ *        predicted : print on a <rate> Hz timer; between ranges, the last
+ *                    fix moved along the tracker's velocity (flag PREDICTED
+ *                    when no range arrived since the last output);
+ *   4. command task: reads lines from the USB port (the visualizer's
+ *      controls): RATE,<4..40>  MODE,measured|predicted  DELTA,RESET  CFG?
+ *      The position task applies them, keeps them in flash (NVS) and
+ *      answers CFG,<rate_hz>,<mode>.
  *
- * Only the position task prints RNG/POS lines, so lines never interleave.
+ * Only the position task prints RNG/POS/CFG lines, so lines never interleave.
  *
  * API usage checked against the ESP-IDF v6.1 headers (esp_wifi.h,
  * esp_wifi_types_generic.h) and examples/wifi/ftm.
@@ -21,10 +30,12 @@
  *   RNG,<t_ms>,<anchor_id>,<dist_cm>,<rtt_ps>,<rssi>,<frames>,<status>
  *   POS,<t_ms>,<method>,<x>,<y>,<z>,<sx>,<sy>,<sz>,<residual_m>,<n>,<flags>
  *   POS  x= 1.92 m  y= 2.41 m  z= 0.78 m  (+/- 0.40, 0.40, 1.10)  n=5  ok
+ *   CFG,<rate_hz>,<measured|predicted>
  *
  * Written with AI assistance (Claude); reviewed and tested by the team.
  */
 
+#include <ctype.h>
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
@@ -43,6 +54,9 @@
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 
 #include "anchors_config.h"   /* generated from config/anchors.json */
@@ -66,13 +80,6 @@
 #else
 #define SOLVE_EVERY_RANGE 0
 #endif
-/* Undefined when per-range mode is off (then it isn't used), or when the
- * build's sdkconfig predates the option: fall back to the 4 Hz default. */
-#ifdef CONFIG_IPS_SOLVE_PERIOD_MS
-#define SOLVE_PERIOD_MS CONFIG_IPS_SOLVE_PERIOD_MS
-#else
-#define SOLVE_PERIOD_MS 250
-#endif
 #if CONFIG_IPS_WIFI_DRIVER_LOGS
 #define WIFI_DRIVER_LOGS 1
 #else
@@ -88,6 +95,30 @@
 #else
 #define METHOD_RSSI false
 #endif
+#if CONFIG_IPS_METHOD_DELTA
+#define METHOD_DELTA true
+#define DELTA_START_X_CM CONFIG_IPS_DELTA_START_X_CM
+#define DELTA_START_Y_CM CONFIG_IPS_DELTA_START_Y_CM
+#define DELTA_START_Z_CM CONFIG_IPS_DELTA_START_Z_CM
+#define DELTA_SMOOTH_MS CONFIG_IPS_DELTA_SMOOTH_MS
+#else
+#define METHOD_DELTA false
+#define DELTA_START_X_CM (-1)
+#define DELTA_START_Y_CM (-1)
+#define DELTA_START_Z_CM (-1)
+#define DELTA_SMOOTH_MS 0
+#endif
+
+#ifdef CONFIG_IPS_RATE_HZ
+#define DEFAULT_RATE_HZ CONFIG_IPS_RATE_HZ
+#else
+#define DEFAULT_RATE_HZ 14   /* per-round mode: the rate isn't used */
+#endif
+#if CONFIG_IPS_MODE_PREDICTED
+#define DEFAULT_MODE MODE_PREDICTED
+#else
+#define DEFAULT_MODE MODE_MEASURED
+#endif
 
 #define FTM_DONE_BIT        BIT0
 #define MAX_SCAN_RECORDS    32
@@ -95,6 +126,13 @@
 #define QUEUE_LEN           32
 #define RANGING_STACK       4096
 #define POSITION_STACK      6144
+#define COMMAND_STACK       3072
+#define RATE_MIN_HZ         4
+#define RATE_MAX_HZ         40
+/* Predicted mode never moves a fix further ahead than this past the last
+ * solve, so a mobile that lost every anchor doesn't drift away. */
+#define PREDICT_MAX_AHEAD_MS 250
+#define NVS_NAMESPACE       "ips"
 /* After cancelling a timed-out session, give the driver this long to send
  * its "user terminated" report so it doesn't land in the next session. */
 #define FTM_CANCEL_SETTLE_MS 100
@@ -116,7 +154,11 @@ typedef struct {
 typedef enum {
     MSG_RANGE,      /* one FTM session finished (successfully or not) */
     MSG_ROUND_END,  /* every found anchor has been tried once: solve now */
+    MSG_TICK,       /* predicted mode: output timer fired */
+    MSG_CONFIG,     /* a command from the USB port (rate, mode or query) */
 } msg_kind_t;
+
+typedef enum { MODE_MEASURED = 0, MODE_PREDICTED = 1 } out_mode_t;
 
 typedef struct {
     msg_kind_t kind;
@@ -128,6 +170,11 @@ typedef struct {
     int rssi;           /* valid if has_rssi */
     bool has_rssi;
     int frames;         /* valid FTM frames in the report */
+    /* MSG_CONFIG only: */
+    int cfg_rate_hz;    /* new rate, or 0 = unchanged */
+    int cfg_mode;       /* new out_mode_t, or -1 = unchanged */
+    bool cfg_reset_delta; /* put the delta method (yellow) back at its start */
+    bool cfg_bad;       /* the command didn't parse */
 } range_msg_t;
 
 static anchor_link_t s_links[IPS_NUM_ANCHORS];
@@ -411,6 +458,85 @@ static void ranging_task(void *arg)
 
 static ips_pipeline_t s_pipe;   /* filters, solver, tracker (ips_pipeline.c) */
 
+/* Output rate and mode: owned by the position task (set through MSG_CONFIG). */
+static int s_rate_hz = DEFAULT_RATE_HZ;
+static out_mode_t s_mode = DEFAULT_MODE;
+static esp_timer_handle_t s_tick_timer;
+
+static const char *mode_name(out_mode_t m)
+{
+    return m == MODE_PREDICTED ? "predicted" : "measured";
+}
+
+static void print_cfg(void)
+{
+    printf("CFG,%d,%s\n", s_rate_hz, mode_name(s_mode));
+}
+
+/* Rate and mode survive a reboot (NVS). Missing or invalid: Kconfig defaults. */
+static void settings_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) return;
+    uint8_t rate, mode;
+    if (nvs_get_u8(h, "rate", &rate) == ESP_OK && rate >= RATE_MIN_HZ && rate <= RATE_MAX_HZ) {
+        s_rate_hz = rate;
+    }
+    if (nvs_get_u8(h, "mode", &mode) == ESP_OK && mode <= MODE_PREDICTED) {
+        s_mode = (out_mode_t)mode;
+    }
+    nvs_close(h);
+}
+
+static void settings_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u8(h, "rate", (uint8_t)s_rate_hz);
+    nvs_set_u8(h, "mode", (uint8_t)s_mode);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+/* Measured mode: true at most s_rate_hz times per second, on the first range
+ * at or after each due time. Due times advance by one period, so the average
+ * is s_rate_hz when ranges come faster; when they come slower (the radio is
+ * the limit), the next due time is only half a period away, so every range
+ * is used. Mirrored by tools/ips_ref.SolveClock. */
+static int64_t s_next_due_us;
+static bool s_clock_started;
+
+static void solve_clock_reset(void) { s_clock_started = false; }
+
+static bool solve_due(int64_t t_ms)
+{
+    const int64_t t_us = t_ms * 1000;
+    const int64_t period_us = 1000000 / s_rate_hz;
+    if (s_clock_started && t_us < s_next_due_us) return false;
+    const int64_t base = s_clock_started ? s_next_due_us : t_us;
+    s_next_due_us = base + period_us;
+    if (s_next_due_us < t_us + period_us / 2) s_next_due_us = t_us + period_us / 2;
+    s_clock_started = true;
+    return true;
+}
+
+/* Predicted mode: an esp_timer posts MSG_TICK at s_rate_hz (a FreeRTOS delay
+ * only has 10 ms steps). If the queue is full the tick is skipped. */
+static void tick_cb(void *arg)
+{
+    const range_msg_t tick = { .kind = MSG_TICK };
+    xQueueSend(s_queue, &tick, 0);
+}
+
+static void apply_output_settings(void)
+{
+    esp_timer_stop(s_tick_timer);   /* ESP_ERR_INVALID_STATE if not running: fine */
+    solve_clock_reset();
+    if (SOLVE_EVERY_RANGE && s_mode == MODE_PREDICTED) {
+        ESP_ERROR_CHECK(esp_timer_start_periodic(s_tick_timer, 1000000 / s_rate_hz));
+    }
+}
+
 static void print_rng(const range_msg_t *m)
 {
 #if OUT_CSV
@@ -476,9 +602,18 @@ static void pipeline_init(void)
         },
 #else
         .track = false,
+        /* Still used by the delta method's own smoothing. */
+        .tracker = { .max_speed_mps = 2.5, .reset_after_ms = 2000 },
 #endif
         .method_fixedz = METHOD_FIXEDZ,
         .method_rssi = METHOD_RSSI,
+        .method_delta = METHOD_DELTA,
+        .delta_start = {
+            DELTA_START_X_CM >= 0 ? DELTA_START_X_CM / 100.0 : IPS_ROOM_X / 2.0,
+            DELTA_START_Y_CM >= 0 ? DELTA_START_Y_CM / 100.0 : IPS_ROOM_Y / 2.0,
+            DELTA_START_Z_CM >= 0 ? DELTA_START_Z_CM / 100.0 : CONFIG_IPS_Z_ASSUMED_CM / 100.0,
+        },
+        .delta_smooth_ms = DELTA_SMOOTH_MS,
     };
     ips_pipeline_init(&s_pipe, &cfg, IPS_ANCHORS, IPS_NUM_ANCHORS);
 }
@@ -490,43 +625,126 @@ static void solve_and_print(int64_t t_ms)
     for (int i = 0; i < n; i++) print_pos(t_ms, out[i].method, &out[i].fix);
 }
 
-/* Per-range mode: true at most once per SOLVE_PERIOD_MS (on the first range
- * at or after each due time). Due times advance by exactly the period, so
- * the average rate is 1/period even though ranges come every ~70 ms. Every
- * range still goes into the filters; only the solve and the POS lines are
- * paced. Mirrored by tools/ips_ref.SolveClock. */
-static bool solve_due(int64_t t_ms)
+static void handle_config(const range_msg_t *m)
 {
-    static bool started = false;
-    static int64_t next_ms = 0;
-    if (SOLVE_PERIOD_MS <= 0) return true;
-    if (started && t_ms < next_ms) return false;
-    next_ms = (started ? next_ms : t_ms) + SOLVE_PERIOD_MS;
-    if (next_ms <= t_ms) next_ms = t_ms + SOLVE_PERIOD_MS;   /* fell behind: restart */
-    started = true;
-    return true;
+    if (m->cfg_bad) {
+        ESP_LOGW(TAG, "unknown command; use RATE,<%d..%d>  MODE,measured|predicted  "
+                      "DELTA,RESET  CFG?", RATE_MIN_HZ, RATE_MAX_HZ);
+    } else if (m->cfg_reset_delta) {
+        ips_pipeline_delta_reset(&s_pipe);
+        ESP_LOGI(TAG, "delta method (yellow) reset to its start point");
+    } else if (m->cfg_rate_hz || m->cfg_mode >= 0) {
+        if (m->cfg_rate_hz) s_rate_hz = m->cfg_rate_hz;
+        if (m->cfg_mode >= 0) s_mode = (out_mode_t)m->cfg_mode;
+        apply_output_settings();
+        settings_save();
+    }
+    print_cfg();   /* every command is answered with the current settings */
 }
 
 static void position_task(void *arg)
 {
+    print_cfg();
+    bool fresh = false;   /* predicted mode: a range arrived since the last output */
     for (;;) {
         range_msg_t m;
         if (xQueueReceive(s_queue, &m, portMAX_DELAY) != pdTRUE) continue;
 
-        if (m.kind == MSG_ROUND_END) {
-            /* Every found anchor was tried once. In per-range mode the
-             * position was already updated after each range. */
-            if (!SOLVE_EVERY_RANGE) solve_and_print(m.t_ms);
+        switch (m.kind) {
+        case MSG_CONFIG:
+            handle_config(&m);
+            continue;
+        case MSG_TICK: {
+            if (s_mode != MODE_PREDICTED) continue;   /* a tick left over from a switch */
+            const int64_t t = now_ms();
+            ips_pos_t out[IPS_NUM_METHODS];
+            const int n = ips_pipeline_predict(&s_pipe, t, PREDICT_MAX_AHEAD_MS, out);
+            for (int i = 0; i < n; i++) {
+                if (!fresh) out[i].fix.flags |= IPS_FLAG_PREDICTED;
+                print_pos(t, out[i].method, &out[i].fix);
+            }
+            fresh = false;
             continue;
         }
+        case MSG_ROUND_END:
+            /* Every found anchor was tried once. In per-range mode the
+             * position is updated as the ranges come in instead. */
+            if (!SOLVE_EVERY_RANGE) solve_and_print(m.t_ms);
+            continue;
+        case MSG_RANGE:
+            break;
+        }
+
         print_rng(&m);
         if (strcmp(m.status, "ok") == 0) {
             ips_pipeline_add_range(&s_pipe, m.idx, m.t_ms, m.dist_cm / 100.0,
                                    m.has_rssi, (double)m.rssi);
         }
-        /* Per-range mode: solve on the newest ranges at a steady rate
-         * (SOLVE_PERIOD_MS, 4 Hz by default), not once per round. */
-        if (SOLVE_EVERY_RANGE && solve_due(m.t_ms)) solve_and_print(m.t_ms);
+        if (!SOLVE_EVERY_RANGE) continue;
+        if (s_mode == MODE_PREDICTED) {
+            /* Feed the tracker now; the timer prints. */
+            ips_pos_t out[IPS_NUM_METHODS];
+            ips_pipeline_solve(&s_pipe, m.t_ms, out);
+            fresh = true;
+        } else if (solve_due(m.t_ms)) {
+            solve_and_print(m.t_ms);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Command task (USB port)                                                   */
+/* ------------------------------------------------------------------------ */
+
+/* "RATE,20", "MODE,predicted", "CFG?" (case-insensitive) -> msg. */
+static void parse_command(char *line, range_msg_t *msg)
+{
+    *msg = (range_msg_t){ .kind = MSG_CONFIG, .cfg_rate_hz = 0, .cfg_mode = -1 };
+    for (char *c = line; *c; c++) *c = (char)toupper((unsigned char)*c);
+    if (strcmp(line, "CFG?") == 0) return;
+    if (strncmp(line, "RATE,", 5) == 0) {
+        char *end = NULL;
+        const long hz = strtol(line + 5, &end, 10);
+        if (end != line + 5 && *end == '\0' && hz >= RATE_MIN_HZ && hz <= RATE_MAX_HZ) {
+            msg->cfg_rate_hz = (int)hz;
+            return;
+        }
+    } else if (strcmp(line, "MODE,MEASURED") == 0) {
+        msg->cfg_mode = MODE_MEASURED;
+        return;
+    } else if (strcmp(line, "MODE,PREDICTED") == 0) {
+        msg->cfg_mode = MODE_PREDICTED;
+        return;
+    } else if (strcmp(line, "DELTA,RESET") == 0) {
+        msg->cfg_reset_delta = true;
+        return;
+    }
+    msg->cfg_bad = true;
+}
+
+static void command_task(void *arg)
+{
+    char line[48];
+    size_t len = 0;
+    bool overflow = false;
+    for (;;) {
+        uint8_t buf[32];
+        const int n = usb_serial_jtag_read_bytes(buf, sizeof(buf), portMAX_DELAY);
+        for (int i = 0; i < n; i++) {
+            const char c = (char)buf[i];
+            if (c != '\n' && c != '\r') {
+                if (len < sizeof(line) - 1) line[len++] = c; else overflow = true;
+                continue;
+            }
+            if (len == 0 && !overflow) continue;   /* blank line, or the \n of \r\n */
+            line[len] = '\0';
+            range_msg_t msg;
+            parse_command(line, &msg);
+            if (overflow) msg.cfg_bad = true;
+            xQueueSend(s_queue, &msg, portMAX_DELAY);
+            len = 0;
+            overflow = false;
+        }
     }
 }
 
@@ -546,6 +764,14 @@ void app_main(void)
      * sessions/s that crowds the serial link, so hide them unless asked. */
     esp_log_level_set("wifi", WIFI_DRIVER_LOGS ? ESP_LOG_WARN : ESP_LOG_ERROR);
     pipeline_init();
+    settings_load();
+
+    /* Let the console read as well as write on the USB port: output goes
+     * through the driver's buffer, input reaches command_task. */
+    usb_serial_jtag_driver_config_t usj = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+    usj.tx_buffer_size = 4096;   /* a 40 Hz burst of POS lines fits */
+    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usj));
+    usb_serial_jtag_vfs_use_driver();
 
     s_ftm_events = xEventGroupCreate();
     s_queue = xQueueCreate(QUEUE_LEN, sizeof(range_msg_t));
@@ -553,6 +779,8 @@ void app_main(void)
         ESP_LOGE(TAG, "out of memory at startup");
         abort();
     }
+    const esp_timer_create_args_t tick_args = { .callback = tick_cb, .name = "ips_tick" };
+    ESP_ERROR_CHECK(esp_timer_create(&tick_args, &s_tick_timer));
 
     wifi_init_station();
     ESP_LOGI(TAG, "mobile up: %d anchors configured, room %.2f x %.2f x %.2f m, "
@@ -564,8 +792,12 @@ void app_main(void)
     ESP_LOGI(TAG, "first scan: %d of %d anchors found", known < 0 ? 0 : known,
              IPS_NUM_ANCHORS);
     warn_missing_anchors();
+    ESP_LOGI(TAG, "output: %d Hz, %s (change with RATE,<%d..%d> / MODE,measured|predicted)",
+             s_rate_hz, mode_name(s_mode), RATE_MIN_HZ, RATE_MAX_HZ);
+    apply_output_settings();
 
     /* Position task first and at a higher priority, so the queue drains. */
     xTaskCreate(position_task, "ips_position", POSITION_STACK, NULL, 6, NULL);
     xTaskCreate(ranging_task, "ips_ranging", RANGING_STACK, NULL, 5, NULL);
+    xTaskCreate(command_task, "ips_command", COMMAND_STACK, NULL, 4, NULL);
 }

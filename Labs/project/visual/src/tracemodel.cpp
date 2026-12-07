@@ -73,6 +73,10 @@ void TraceModel::clearTrails() {
     for (auto &t : m_trails) t.clear();
 }
 
+void TraceModel::clearTrail(const QString &method) {
+    if (auto it = m_trails.find(method); it != m_trails.end()) it->clear();
+}
+
 QStringList TraceModel::methods() const {
     QStringList out;
     for (const QString &m : kKnownMethods)

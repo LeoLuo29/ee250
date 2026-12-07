@@ -11,11 +11,15 @@
  *       <max_iter> <cond_max> <nlos_max_drop> <nlos_resid> <track 0|1>
  *       <track_tau_ms> <track_max_speed> <track_reset_ms>
  *       <fixedz 0|1> <rssi 0|1> <room_x> <room_y> <room_z>
+ *       <delta 0|1> <delta_start_x> <delta_start_y> <delta_start_z> <delta_smooth_ms>
+ *   then any number of the lines below, plus "D" (ips_pipeline_delta_reset)
  *   A <n>, then n lines: <id> <x> <y> <z> <cal_a> <cal_b_m> <rssi_p0> <rssi_n>
  *   then any number of:
  *     R <t_ms> <anchor_index> <dist_m> <has_rssi 0|1> <rssi>
  *     S <t_ms>
- * stdout, for each S, one line per method:
+ *     U <t_ms>                      (solve, print nothing: predicted mode)
+ *     P <t_ms> <max_ahead_ms>       (ips_pipeline_predict)
+ * stdout, for each S or P, one line per method:
  *   <method> <x> <y> <z> <sx> <sy> <sz> <residual> <n> <flags or ->
  *
  * Written with AI assistance (Claude); reviewed and tested by the team.
@@ -31,7 +35,7 @@ int main(void)
     ips_pipeline_cfg_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     long long stale, reset;
-    int track, fixedz, rssi;
+    int track, fixedz, rssi, delta;
     if (scanf(" CFG %d %lf %lld %lf %lf %lf %d %lf %d %lf %d %lf %lf %lld %d %d %lf %lf %lf",
               &cfg.median_len, &cfg.ema_tau_ms, &stale, &cfg.sigma_r_m, &cfg.rssi_sigma_m,
               &cfg.z_assumed_m, &cfg.solver.max_iter, &cfg.solver.cond_max,
@@ -40,6 +44,11 @@ int main(void)
               &cfg.solver.room[0], &cfg.solver.room[1], &cfg.solver.room[2]) != 19) {
         return 2;
     }
+    if (scanf("%d %lf %lf %lf %lf", &delta, &cfg.delta_start[0], &cfg.delta_start[1],
+              &cfg.delta_start[2], &cfg.delta_smooth_ms) != 5) {
+        return 2;
+    }
+    cfg.method_delta = delta != 0;
     cfg.stale_ms = stale;
     cfg.tracker.reset_after_ms = reset;
     cfg.track = track != 0;
@@ -69,10 +78,23 @@ int main(void)
             double dist, r;
             if (scanf("%lld %d %lf %d %lf", &t, &idx, &dist, &has_rssi, &r) != 5) return 2;
             ips_pipeline_add_range(&pipe, idx, t, dist, has_rssi != 0, r);
-        } else if (strcmp(kind, "S") == 0) {
+        } else if (strcmp(kind, "D") == 0) {
+            ips_pipeline_delta_reset(&pipe);
+        } else if (strcmp(kind, "U") == 0) {
             if (scanf("%lld", &t) != 1) return 2;
             ips_pos_t out[IPS_NUM_METHODS];
-            const int k = ips_pipeline_solve(&pipe, t, out);
+            ips_pipeline_solve(&pipe, t, out);
+        } else if (strcmp(kind, "S") == 0 || strcmp(kind, "P") == 0) {
+            if (scanf("%lld", &t) != 1) return 2;
+            ips_pos_t out[IPS_NUM_METHODS];
+            int k;
+            if (kind[0] == 'S') {
+                k = ips_pipeline_solve(&pipe, t, out);
+            } else {
+                long long ahead;
+                if (scanf("%lld", &ahead) != 1) return 2;
+                k = ips_pipeline_predict(&pipe, t, ahead, out);
+            }
             for (int i = 0; i < k; i++) {
                 const ips_fix_t *f = &out[i].fix;
                 char flags[96];

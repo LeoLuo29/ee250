@@ -112,23 +112,37 @@ menu "IPS mobile"
     menu "Filtering and solving"
 
         config IPS_SOLVE_EVERY_RANGE
-            bool "Update the position as new ranges come in (not once per round)"
+            bool "Update the position after every range (not once per round)"
             default y
             help
-                Solve on the newest ranges, paced by the period below,
-                instead of waiting for every anchor to be tried.
+                With N anchors this gives N times more position updates.
                 Off: solve once after every found anchor was tried.
 
-        config IPS_SOLVE_PERIOD_MS
-            int "Position update period (ms, 0 = after every range)"
+        config IPS_RATE_HZ
+            int "Position output rate at first boot (Hz)"
             depends on IPS_SOLVE_EVERY_RANGE
-            range 0 5000
-            default 250
+            range 4 40
+            default 14
             help
-                250 = 4 position updates per second. Ranging still runs as
-                fast as the radio allows (~14 ranges/s with 8 frames) and
-                every range goes into the filters; only the solve and POS
-                lines are paced. 0 = solve after every range (~14 Hz).
+                Change it at run time from the visualizer ("Output rate"
+                box), or by sending RATE,<4..40> over the USB port. The last
+                value set is kept in flash and wins over this default.
+                In measured mode the radio's ~14.6 ranges/s is the real
+                upper limit; predicted mode can go up to 40.
+
+        choice IPS_MODE
+            prompt "Output mode at first boot"
+            depends on IPS_SOLVE_EVERY_RANGE
+            default IPS_MODE_MEASURED
+            help
+                Switch at run time with the visualizer's "Switch mode"
+                button, or MODE,measured / MODE,predicted over USB.
+
+            config IPS_MODE_MEASURED
+                bool "Measured: only real solves, at most the radio's rate"
+            config IPS_MODE_PREDICTED
+                bool "Predicted: fixed rate, filling in between ranges"
+        endchoice
 
         config IPS_MEDIAN_LEN
             int "Per-anchor median window (samples)"
@@ -251,6 +265,45 @@ menu "IPS mobile"
         config IPS_METHOD_RSSI
             bool "Also compute the RSSI method (baseline)"
             default y
+
+        config IPS_METHOD_DELTA
+            bool "Also compute the delta method (yellow trace)"
+            default y
+            help
+                Adds up position CHANGES from the change of each anchor's
+                smoothed distance, starting at the start point below. A
+                constant range offset per anchor cancels out, so it needs no
+                calibration, but errors add up: reset it (visualizer "Reset
+                yellow", or DELTA,RESET over USB) with the mobile at the
+                start point. Also restarts there at every boot.
+
+        config IPS_DELTA_START_X_CM
+            int "Delta method start x (cm, -1 = room center)"
+            depends on IPS_METHOD_DELTA
+            range -1 100000
+            default -1
+
+        config IPS_DELTA_START_Y_CM
+            int "Delta method start y (cm, -1 = room center)"
+            depends on IPS_METHOD_DELTA
+            range -1 100000
+            default -1
+
+        config IPS_DELTA_START_Z_CM
+            int "Delta method start z (cm, -1 = the assumed height above)"
+            depends on IPS_METHOD_DELTA
+            range -1 100000
+            default -1
+
+        config IPS_DELTA_SMOOTH_MS
+            int "Delta method output smoothing time constant (ms, 0 = off)"
+            depends on IPS_METHOD_DELTA
+            range 0 10000
+            default 1000
+            help
+                An alpha-beta tracker on the yellow trace's output (the sum
+                itself is not smoothed). In simulation 1000 ms cut the
+                wobble by ~40 % for ~0.2 s more lag, at the same error.
 
     endmenu
 

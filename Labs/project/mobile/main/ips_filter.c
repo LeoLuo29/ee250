@@ -117,3 +117,15 @@ void ips_tracker_update(ips_tracker_t *t, const ips_tracker_cfg_t *cfg,
     for (int k = 0; k < m; k++) out[k] = t->x[k];
     t->last_ms = t_ms;
 }
+
+bool ips_tracker_predict(const ips_tracker_t *t, int m, int64_t t_ms,
+                         int64_t max_ahead_ms, const double room[3], double out[])
+{
+    if (!t->has_value) return false;
+    int64_t ahead_ms = t_ms - t->last_ms;
+    if (ahead_ms < 0) ahead_ms = 0;
+    if (ahead_ms > max_ahead_ms) ahead_ms = max_ahead_ms;
+    const double dt = (double)ahead_ms / 1000.0;
+    for (int k = 0; k < m; k++) out[k] = clampd(t->x[k] + t->v[k] * dt, 0.0, room[k]);
+    return true;
+}

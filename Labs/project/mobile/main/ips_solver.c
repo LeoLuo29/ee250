@@ -58,6 +58,11 @@ static int gauss_solve(int m, const mat3_t A, const double b[3], double x[3])
     return 0;
 }
 
+int ips_linsolve3(const double A[3][3], const double b[3], double x[3])
+{
+    return gauss_solve(3, A, b, x);
+}
+
 /* Inverse of a symmetric matrix, one column at a time. */
 static int mat_inverse(int m, const mat3_t A, mat3_t inv)
 {
@@ -398,6 +403,7 @@ void ips_flags_str(uint32_t flags, char *buf, size_t len)
         {IPS_FLAG_XY_CLAMPED, "XY_CLAMPED"},
         {IPS_FLAG_FEW_ANCHORS, "FEW_ANCHORS"},
         {IPS_FLAG_NLOS_DROPPED, "NLOS_DROPPED"},
+        {IPS_FLAG_PREDICTED, "PREDICTED"},
     };
     if (!buf || len == 0) return;
     buf[0] = '\0';

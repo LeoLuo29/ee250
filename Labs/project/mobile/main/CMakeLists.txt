@@ -1,6 +1,7 @@
 idf_component_register(SRCS "mobile_main.c" "ips_solver.c" "ips_filter.c" "ips_pipeline.c"
                        INCLUDE_DIRS "."
-                       PRIV_REQUIRES esp_wifi esp_netif esp_event nvs_flash esp_timer)
+                       PRIV_REQUIRES esp_wifi esp_netif esp_event nvs_flash esp_timer
+                                     esp_driver_usb_serial_jtag)
 
 # anchors_config.h is generated from config/anchors.json (the single source
 # of truth) into the build folder on every build where the JSON changed.

@@ -105,6 +105,12 @@ void SerialSource::tryOpen() {
     }
 }
 
+bool SerialSource::sendLine(const QString &line) {
+    if (!m_serial.isOpen()) return false;
+    const QByteArray bytes = line.toUtf8() + '\n';
+    return m_serial.write(bytes) == bytes.size();
+}
+
 void SerialSource::onReadyRead() {
     m_buf += m_serial.readAll();
     qsizetype nl;

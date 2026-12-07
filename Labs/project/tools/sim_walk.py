@@ -32,7 +32,7 @@ from pathlib import Path
 import numpy as np
 
 from .ips_config import RoomCfg, load_config
-from .ips_ref import PARAMS_BEFORE, Params, Pipeline, SolveClock
+from .ips_ref import MODE_PREDICTED, PARAMS_BEFORE, Params, Pipeline, SolveClock
 from .ips_serial import RangeRecord, format_record
 
 PROJECT = Path(__file__).resolve().parent.parent
@@ -72,11 +72,11 @@ def simulate(cfg: RoomCfg, params: Params, seconds: float, seed: int,
     room = np.array(cfg.size)
     pipe = Pipeline(cfg, params)
     lines: list[str] = []
-    tracks: dict[str, Track] = {m: Track() for m in ("ftm3d", "fixedz", "rssi")}
+    tracks: dict[str, Track] = {m: Track() for m in ("ftm3d", "fixedz", "rssi", "delta")}
     t0 = 1500                                # the mobile's uptime when ranging starts
 
-    def emit(t_ms: int) -> None:
-        for pos in pipe.solve(t_ms):
+    def emit(t_ms: int, records=None) -> None:
+        for pos in (pipe.solve(t_ms) if records is None else records):
             lines.append(format_record(pos))
             if pos.method == "ftm3d" and pos.x is not None:
                 z = pos.z if pos.z is not None else math.nan
@@ -91,7 +91,15 @@ def simulate(cfg: RoomCfg, params: Params, seconds: float, seed: int,
                 tr.est.append(np.array([pos.x, pos.y,
                                         pos.z if pos.z is not None else math.nan]))
 
-    clock = SolveClock(params.solve_period_ms)
+    # Output pacing, as on the board: measured mode solves on ranges, at most
+    # rate_hz; predicted mode solves on every range silently and prints on a
+    # rate_hz timer, moving the last fix along the tracker's velocity.
+    predicted = params.solve_every_range and params.mode == MODE_PREDICTED
+    clock = SolveClock(params.rate_hz)
+    period_us = 1_000_000 // params.rate_hz
+    next_tick_us = t0 * 1000 + period_us
+    fresh = False
+
     t_ms = t0
     while t_ms < seconds * 1000 + t0:
         for a in cfg.anchors:
@@ -114,9 +122,17 @@ def simulate(cfg: RoomCfg, params: Params, seconds: float, seed: int,
                     int(round(2 * d / SPEED_OF_LIGHT * 1e12)),
                     int(round(rssi + rng.normal(0, 4))),
                     frames - int(rng.integers(0, 3)), "ok")
+            while predicted and next_tick_us < t_ms * 1000:   # ticks before this range
+                tick_ms = next_tick_us // 1000
+                emit(tick_ms, pipe.predict(tick_ms, stale=not fresh))
+                fresh = False
+                next_tick_us += period_us
             lines.append(format_record(rec))
             pipe.add_range(rec)
-            if params.solve_every_range and clock.due(t_ms):
+            if predicted:
+                pipe.solve(t_ms)
+                fresh = True
+            elif params.solve_every_range and clock.due(t_ms):
                 emit(t_ms)
         if not params.solve_every_range:
             emit(t_ms)

@@ -95,6 +95,15 @@ void ips_tracker_update(ips_tracker_t *t, const ips_tracker_cfg_t *cfg,
                         const double meas[], int m, int64_t t_ms,
                         const double room[3], double out[]);
 
+/*
+ * Where the tracker expects the mobile at t_ms, without changing it:
+ * x + v * dt per axis, dt = t_ms - (time of the last fix), limited to
+ * 0..max_ahead_ms so a lost mobile doesn't drift off; clamped to the room.
+ * Returns false (out untouched) if the tracker has no fix yet.
+ */
+bool ips_tracker_predict(const ips_tracker_t *t, int m, int64_t t_ms,
+                         int64_t max_ahead_ms, const double room[3], double out[]);
+
 #ifdef __cplusplus
 }
 #endif

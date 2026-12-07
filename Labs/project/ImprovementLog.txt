@@ -48,7 +48,18 @@ Still to do on hardware:
 
 
 
-V3.
+V4.
 
-Position updates back to 4 Hz (2026-12-06): new menuconfig setting IPS_SOLVE_PERIOD_MS = 250 (0 = after every range, ~14 Hz). The radio still ranges at ~14 ranges/s and every range feeds the filters; only the solve and POS lines are paced, on a fixed 250 ms clock (4.0 Hz average). Simulated walk: same accuracy and lag as 14 Hz. The alternative (16 FTM frames, ~4.8 Hz) was clearly worse: each anchor updates only ~1x/s.
-Note: the first build after this change didn't pick up the new option until "idf.py reconfigure"; the firmware now falls back to 250 ms if the option is missing.
+Output rate set from the visualizer (2026-12-06): "Mobile output rate" box, 4-40 Hz + Apply, and a "Switch mode" button:
+- measured: solve and print on new ranges, at most the set rate. The radio delivers ~14.6 ranges/s, so above ~14 Hz every range is used (same as the v2 14 Hz version).
+- predicted: print exactly the set rate on a timer; between ranges the last fix is moved along the tracker's velocity (max 250 ms ahead), flag PREDICTED when no new range arrived. Smoother-looking motion, but no new information (simulated error a few cm higher).
+The mobile reads RATE,<hz> / MODE,measured|predicted / CFG? from USB, answers CFG,<hz>,<mode>, and keeps the setting in flash. The console moved to the native USB port only (UART at 115200 couldn't carry 40 Hz output). Default at first boot: 14 Hz, measured.
+
+
+
+V5.
+
+Yellow trace, "FTM, integrated changes" (method "delta", 2026-12-06): instead of solving for the position, the mobile takes the change of each anchor's smoothed distance (median + EMA on every packet) since a reference point, turns it into a change of position, and adds the changes up from a start point (default room center at 0.75 m; menuconfig IPS_DELTA_START_*). Constant per-anchor range offsets cancel, so it needs no calibration. It restarts at every boot and when "Reset yellow" is pressed (do it with the mobile at the start point). Its output follows the same rate and mode as the other traces.
+Simulation (0.4 m noise, 60 s): without range offsets it is worse than ftm3d (0.83 m vs 0.41 m median error); with 0.5-1.5 m uncalibrated offsets per anchor it is the best (0.85 m vs 1.17 m ftm3d, 1.79 m fixedz), and it lags less (0.3 s vs 0.9 s). Error did not grow over 2 minutes.
+
+V5b. Smoothing on the yellow trace's output: its own alpha-beta tracker, time constant IPS_DELTA_SMOOTH_MS = 1000 ms (0 = off). Only the displayed position is smoothed; the integrated sum underneath is unchanged, so smoothing never feeds back. Simulation: wobble per 0.25 s 0.23 m -> 0.14 m, lag 0.32 s -> 0.50 s, median error 0.85 m -> 0.88 m (a plain moving average smoothed a little more but doubled the lag). Reset also resets the smoothing, so yellow jumps straight back to the start. In predicted mode yellow now moves along its velocity like the other traces.

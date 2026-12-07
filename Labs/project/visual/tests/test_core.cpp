@@ -57,6 +57,19 @@ private slots:
         QVERIFY(p.hasXY());
     }
 
+    void parsesMobileConfig() {
+        QCOMPARE(*parseConfigLine("CFG,20,predicted\r"), (MobileConfig{20, "predicted"}));
+        QCOMPARE(*parseConfigLine("CFG,4,MEASURED"), (MobileConfig{4, "measured"}));
+        QVERIFY(!parseConfigLine("CFG,3,measured"));     // below 4 Hz
+        QVERIFY(!parseConfigLine("CFG,41,measured"));    // above 40 Hz
+        QVERIFY(!parseConfigLine("CFG,10,fast"));
+        QVERIFY(!parseConfigLine("CFG,10"));
+        QVERIFY(!parseConfigLine("POS,1,ftm3d,1,1,1,,,,,5,"));
+        QVERIFY(!parseLine("CFG,20,predicted"));         // not a data record
+        QCOMPARE(rateCommand(25), QString("RATE,25"));
+        QCOMPARE(modeCommand(kModePredicted), QString("MODE,predicted"));
+    }
+
     void ignoresOtherLines_data() {
         QTest::addColumn<QString>("line");
         QTest::newRow("empty") << "";
@@ -171,6 +184,17 @@ private slots:
         m.add(pos(1, 1, "rssi"), 0);
         m.add(pos(1, 1, "ftm3d"), 0);
         QCOMPARE(m.methods(), QStringList({"ftm3d", "rssi", "zzz"}));
+        m.add(pos(1, 1, "delta"), 0);
+        QCOMPARE(m.methods(), QStringList({"ftm3d", "rssi", "delta", "zzz"}));
+    }
+
+    void clearOneTrail() {
+        TraceModel m;
+        m.add(pos(1, 1, "delta"), 0);
+        m.add(pos(1, 1, "ftm3d"), 0);
+        m.clearTrail("delta");
+        QVERIFY(m.trail("delta").empty());
+        QCOMPARE(m.trail("ftm3d").size(), size_t(1));
     }
 
     void anchorActivityUsesLastGoodRange() {

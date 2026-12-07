@@ -67,6 +67,7 @@ public:
     double trailSeconds() const { return m_trailS; }
     void clear();          // everything (replay seek)
     void clearTrails();    // only the drawn traces
+    void clearTrail(const QString &method);   // one method's drawn trace
 
     QStringList methods() const;   // known methods first, then others
     std::vector<PosRecord> trail(const QString &method) const;
