@@ -30,6 +30,9 @@ and `POS,...` lines (engineering prompt, section 5.3).
     markers in the views and the table's Status column use the same colors;
     hover the status for the last raw FTM status.
 - **Raw serial console**, which replaces `idf.py monitor` while the visualizer runs.
+- **Anchor setup…**: where the anchors are, typed in (Manual) or measured with
+  the mobile (Automatic, `tools/survey.py`), saved into `config/anchors.json`
+  (see below).
 - **Calibrate anchors…**: records the mobile at measured spots and fits each
   anchor's range correction with `tools/calib.py` (see below).
 - **Logging** to `eval/logs/<timestamp>_<label>.csv` (one RNG/POS line per row,
@@ -47,6 +50,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j8
 ./build/ips_visual_tests          # unit tests (parser, config, transform, model, calibration)
 QT_QPA_PLATFORM=offscreen ./build/ips_visual_gui_tests   # calibration window end to end (runs tools/calib.py)
+QT_QPA_PLATFORM=offscreen ./build/ips_visual_setup_tests # anchor setup window end to end (runs tools/survey.py)
 ```
 
 If CMake can't find Qt, add `-DCMAKE_PREFIX_PATH=$(brew --prefix qt)`.
@@ -70,7 +74,8 @@ Useful options:
 | `--truth X,Y,Z` | Mark the ground-truth point (evaluation runs) |
 | `--log --label P3_h075` | Start logging immediately, with a label in the file name |
 | `--calibrate` | Open the calibration window at startup |
-| `--python PATH` | Python with NumPy for `tools/calib.py` (default `$IPS_PYTHON`, else `python3`) |
+| `--anchor-setup` | Open the anchor setup window at startup |
+| `--python PATH` | Python with NumPy for `tools/calib.py` and `tools/survey.py` (default `$IPS_PYTHON`, else `python3`) |
 
 **Only one program can open the serial port at a time.** Close `idf.py monitor`
 before starting the visualizer, and the other way round.
@@ -79,6 +84,29 @@ Auto-detect picks the first port whose USB vendor is Espressif (native USB),
 CP210x, CH34x or FTDI. Opening the port may reset the board once, the same as
 `idf.py monitor` does. If the board is unplugged, the app shows
 "disconnected" and reconnects by itself.
+
+## Anchor setup (where the anchors are)
+
+The mobile computes its position from the anchor coordinates in
+`config/anchors.json`, so they must match where the anchors really are.
+**Anchor setup…** (or `--anchor-setup`) fills them in two ways:
+
+- **Manual**: pick a floor corner as (0, 0), tape-measure each anchor's
+  antenna, type x, y, z and the room size, **Save to anchors.json**.
+- **Automatic**: type only the heights (z), then hold the mobile's antenna
+  right next to each anchor's antenna in turn and press **Record here**
+  (15 s each, keep still). **Compute positions** runs `tools/survey.py`,
+  which works out the anchor-to-anchor distances and lays the anchors out
+  (origin at the first "Axes" anchor, x axis toward the second, then shifted
+  so every coordinate is ≥ 0). It also measures each anchor's range offset:
+  the close-up reading should be ~0 m, and every pair is measured both ways,
+  so even a board whose close-up reading clips at 0.15 m gets its offset.
+  Check the table, then **Save** (with "Also save the measured offsets as
+  calibration" on, it writes `cal.b_m` too).
+
+Both modes keep every other field in the file (bssid, rssi, comments). After
+saving, the map redraws with the new layout; rebuild and flash the **mobile**
+(close the visualizer first). The anchors don't need reflashing.
 
 ## Calibrate the anchors
 
@@ -121,6 +149,9 @@ Calibration also works on a replayed log.
 | `src/calibrationdialog.*` | The calibration window; runs `tools/calib.py` as a separate process |
 | `tests/test_core.cpp` | Qt Test unit tests for the non-GUI core |
 | `tests/test_calibration_gui.cpp` | Calibration window end to end, offscreen, with the real `tools/calib.py` |
+| `src/survey.*` | Automatic survey: records the mobile at each anchor, builds the `tools/survey.py` command, parses its result |
+| `src/anchorsetupdialog.*` | Anchor setup window (Manual / Automatic), saves `config/anchors.json` |
+| `tests/test_anchor_setup_gui.cpp` | Anchor setup window end to end, offscreen, with the real `tools/survey.py` |
 
 `records`, `roomconfig`, `viewtransform` and `tracemodel` form the
 `ips_core` library, which uses only Qt Core and is shared by the app and the

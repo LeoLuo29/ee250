@@ -63,15 +63,17 @@ int main(int argc, char *argv[]) {
     const QCommandLineOption labelOpt("label", "Label for the log file name.", "label");
     const QCommandLineOption listOpt("list-ports", "List serial ports and exit.");
     const QCommandLineOption pythonOpt(
-        "python", "Python with NumPy, for tools/calib.py (default: $IPS_PYTHON or python3).",
+        "python", "Python with NumPy, for tools/calib.py and tools/survey.py "
+                  "(default: $IPS_PYTHON or python3).",
         "path", qEnvironmentVariable("IPS_PYTHON", "python3"));
     const QCommandLineOption calibOpt("calibrate", "Open the calibration window at startup.");
+    const QCommandLineOption setupOpt("anchor-setup", "Open the anchor setup window at startup.");
     QCommandLineOption exitOpt("exit-after", "Quit after N seconds (testing).", "s");
     exitOpt.setFlags(QCommandLineOption::HiddenFromHelp);
     QCommandLineOption shotOpt("screenshot", "Save a screenshot before --exit-after quits.", "png");
     shotOpt.setFlags(QCommandLineOption::HiddenFromHelp);
     cli.addOptions({portOpt, baudOpt, replayOpt, speedOpt, configOpt, trailOpt, truthOpt,
-                    logOpt, labelOpt, listOpt, pythonOpt, calibOpt, exitOpt, shotOpt});
+                    logOpt, labelOpt, listOpt, pythonOpt, calibOpt, setupOpt, exitOpt, shotOpt});
     cli.process(app);
 
     if (cli.isSet(listOpt)) {
@@ -118,6 +120,7 @@ int main(int argc, char *argv[]) {
          root + "/eval/calib/" + QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss")});
     window.show();
     if (cli.isSet(calibOpt)) window.openCalibration();
+    if (cli.isSet(setupOpt)) window.openAnchorSetup();
     source->start();
     if (cli.isSet(logOpt)) window.startLogging(cli.value(labelOpt));
 
@@ -128,6 +131,8 @@ int main(int argc, char *argv[]) {
                 window.saveScreenshot(shot);
                 if (auto *calib = window.calibrationDialog(); calib && calib->isVisible())
                     calib->grab().save(QString(shot).replace(".png", "_calib.png"));
+                if (auto *setup = window.anchorSetupDialog(); setup && setup->isVisible())
+                    setup->grab().save(QString(shot).replace(".png", "_setup.png"));
             }
             window.close();
         });
