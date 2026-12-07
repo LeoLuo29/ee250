@@ -24,7 +24,7 @@ from tools import gen_config
 from tools.ips_config import ConfigError, load_config, parse_config
 from tools.ips_ref import (FLAG_BAD_GEOMETRY, FLAG_FEW_ANCHORS, FLAG_NLOS_DROPPED,
                            FLAG_XY_CLAMPED, FLAG_Z_CLAMPED, AlphaBeta, MedianEma, Params,
-                           Pipeline, ema_weight, solve_3d, solve_fixedz, solve_robust)
+                           Pipeline, SolveClock, ema_weight, solve_3d, solve_fixedz, solve_robust)
 from tools.ips_serial import RangeRecord, format_record, parse_line
 
 PROJECT = Path(__file__).resolve().parent.parent
@@ -374,6 +374,25 @@ class LatencyFeatureTest(unittest.TestCase):
                 self.assertAlmostEqual(after(70, s), after(250, s), delta=0.12)
         self.assertGreater(after(70, 2.0), 1.6)   # but it does get there
 
+    def test_solve_clock_paces_to_4_hz(self):
+        # Ranges every ~70 ms, solves on a 250 ms clock: 4.0 per second on
+        # average, never two closer than a range apart, never a gap above
+        # period + one range.
+        rng = np.random.default_rng(0)
+        clock, t, solves = SolveClock(250), 0, []
+        for _ in range(3000):
+            t += int(round(70 + rng.normal(0, 8)))
+            if clock.due(t):
+                solves.append(t)
+        gaps = np.diff(solves)
+        self.assertAlmostEqual(len(solves) / ((solves[-1] - solves[0]) / 1000), 4.0, delta=0.05)
+        self.assertLess(gaps.max(), 250 + 110)
+        # After a long stall (a scan), it restarts instead of bursting to catch up.
+        self.assertTrue(clock.due(t + 2000))
+        self.assertFalse(clock.due(t + 2070))
+        # 0 = after every range.
+        self.assertTrue(all(SolveClock(0).due(k) for k in range(5)))
+
     def test_same_timestamp_changes_nothing(self):
         tr = AlphaBeta(1000, 2.5, 2000)
         tr.update([1.0, 1.0], 2, 0, [5, 4, 3])
@@ -437,7 +456,7 @@ class LatencyFeatureTest(unittest.TestCase):
         _, old = simulate(cfg, before, 30, 4, 0.5, 0.15, 0.05, frames=16, timeout_ms=2000)
         s_new, s_old = score(new["fixedz"], room, False), score(old["fixedz"], room, False)
         self.assertLess(s_new["lag_s"], s_old["lag_s"] / 2)
-        self.assertGreater(s_new["rate_hz"], 5 * s_old["rate_hz"])
+        self.assertGreater(s_new["rate_hz"], 3 * s_old["rate_hz"])
         self.assertLess(s_new["h_med"], s_old["h_med"])
 
 

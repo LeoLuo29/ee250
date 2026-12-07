@@ -45,3 +45,10 @@ Still to do on hardware:
 - Measure the anchor positions into config/anchors.json and run tools/calib.py. This is likely the biggest remaining source of jitter.
 - Optional: try 16 FTM frames (menuconfig) and compare with log_stats.
 - Log ~30 s held still at the old 4 Hz settings and at 14 Hz, and run tools/log_stats.py on both.
+
+
+
+V3.
+
+Position updates back to 4 Hz (2026-12-06): new menuconfig setting IPS_SOLVE_PERIOD_MS = 250 (0 = after every range, ~14 Hz). The radio still ranges at ~14 ranges/s and every range feeds the filters; only the solve and POS lines are paced, on a fixed 250 ms clock (4.0 Hz average). Simulated walk: same accuracy and lag as 14 Hz. The alternative (16 FTM frames, ~4.8 Hz) was clearly worse: each anchor updates only ~1x/s.
+Note: the first build after this change didn't pick up the new option until "idf.py reconfigure"; the firmware now falls back to 250 ms if the option is missing.

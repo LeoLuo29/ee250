@@ -46,6 +46,7 @@ class Params:
     """Mirror of the mobile's menuconfig "IPS mobile" settings (same defaults)."""
 
     solve_every_range: bool = True   # CONFIG_IPS_SOLVE_EVERY_RANGE
+    solve_period_ms: int = 250       # CONFIG_IPS_SOLVE_PERIOD_MS (0 = after every range)
     median_len: int = 3              # CONFIG_IPS_MEDIAN_LEN
     ema_tau_ms: int = 300            # CONFIG_IPS_EMA_TAU_MS
     stale_ms: int = 1500             # CONFIG_IPS_STALE_MS
@@ -372,6 +373,27 @@ class AlphaBeta:
                                     -self.max_speed, self.max_speed)
         self.last_ms = t_ms
         return self.x[:m]
+
+
+class SolveClock:
+    """When to solve in per-range mode (mirrors solve_due() in mobile_main.c):
+    at most once per period_ms, on the first range at or after each due time.
+    Due times advance by exactly period_ms, so the average rate is 1/period
+    even though ranges arrive every ~70 ms. period_ms <= 0: every range."""
+
+    def __init__(self, period_ms: int):
+        self.period_ms = period_ms
+        self.next_ms: int | None = None
+
+    def due(self, t_ms: int) -> bool:
+        if self.period_ms <= 0:
+            return True
+        if self.next_ms is not None and t_ms < self.next_ms:
+            return False
+        self.next_ms = (t_ms if self.next_ms is None else self.next_ms) + self.period_ms
+        if self.next_ms <= t_ms:          # fell behind (e.g. a scan): start again from now
+            self.next_ms = t_ms + self.period_ms
+        return True
 
 
 # ---------------------------------------------------------------------------

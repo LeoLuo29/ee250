@@ -66,6 +66,13 @@
 #else
 #define SOLVE_EVERY_RANGE 0
 #endif
+/* Undefined when per-range mode is off (then it isn't used), or when the
+ * build's sdkconfig predates the option: fall back to the 4 Hz default. */
+#ifdef CONFIG_IPS_SOLVE_PERIOD_MS
+#define SOLVE_PERIOD_MS CONFIG_IPS_SOLVE_PERIOD_MS
+#else
+#define SOLVE_PERIOD_MS 250
+#endif
 #if CONFIG_IPS_WIFI_DRIVER_LOGS
 #define WIFI_DRIVER_LOGS 1
 #else
@@ -483,6 +490,23 @@ static void solve_and_print(int64_t t_ms)
     for (int i = 0; i < n; i++) print_pos(t_ms, out[i].method, &out[i].fix);
 }
 
+/* Per-range mode: true at most once per SOLVE_PERIOD_MS (on the first range
+ * at or after each due time). Due times advance by exactly the period, so
+ * the average rate is 1/period even though ranges come every ~70 ms. Every
+ * range still goes into the filters; only the solve and the POS lines are
+ * paced. Mirrored by tools/ips_ref.SolveClock. */
+static bool solve_due(int64_t t_ms)
+{
+    static bool started = false;
+    static int64_t next_ms = 0;
+    if (SOLVE_PERIOD_MS <= 0) return true;
+    if (started && t_ms < next_ms) return false;
+    next_ms = (started ? next_ms : t_ms) + SOLVE_PERIOD_MS;
+    if (next_ms <= t_ms) next_ms = t_ms + SOLVE_PERIOD_MS;   /* fell behind: restart */
+    started = true;
+    return true;
+}
+
 static void position_task(void *arg)
 {
     for (;;) {
@@ -500,9 +524,9 @@ static void position_task(void *arg)
             ips_pipeline_add_range(&s_pipe, m.idx, m.t_ms, m.dist_cm / 100.0,
                                    m.has_rssi, (double)m.rssi);
         }
-        /* Solving after every range (ok or not) gives N times more updates
-         * than once per round with N anchors. */
-        if (SOLVE_EVERY_RANGE) solve_and_print(m.t_ms);
+        /* Per-range mode: solve on the newest ranges at a steady rate
+         * (SOLVE_PERIOD_MS, 4 Hz by default), not once per round. */
+        if (SOLVE_EVERY_RANGE && solve_due(m.t_ms)) solve_and_print(m.t_ms);
     }
 }
 

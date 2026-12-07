@@ -32,7 +32,7 @@ from pathlib import Path
 import numpy as np
 
 from .ips_config import RoomCfg, load_config
-from .ips_ref import PARAMS_BEFORE, Params, Pipeline
+from .ips_ref import PARAMS_BEFORE, Params, Pipeline, SolveClock
 from .ips_serial import RangeRecord, format_record
 
 PROJECT = Path(__file__).resolve().parent.parent
@@ -91,6 +91,7 @@ def simulate(cfg: RoomCfg, params: Params, seconds: float, seed: int,
                 tr.est.append(np.array([pos.x, pos.y,
                                         pos.z if pos.z is not None else math.nan]))
 
+    clock = SolveClock(params.solve_period_ms)
     t_ms = t0
     while t_ms < seconds * 1000 + t0:
         for a in cfg.anchors:
@@ -115,7 +116,7 @@ def simulate(cfg: RoomCfg, params: Params, seconds: float, seed: int,
                     frames - int(rng.integers(0, 3)), "ok")
             lines.append(format_record(rec))
             pipe.add_range(rec)
-            if params.solve_every_range:
+            if params.solve_every_range and clock.due(t_ms):
                 emit(t_ms)
         if not params.solve_every_range:
             emit(t_ms)

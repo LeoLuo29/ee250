@@ -16,7 +16,7 @@ scan channel 6 for "IPS_ANCHOR_<id>"  ->  look up (x, y, z) by id in config/anch
         |
 ranging task (FreeRTOS)       one FTM session per anchor, round robin, never two at once
         |  queue (range_msg_t)
-position task (FreeRTOS)      prints RNG line, then after EVERY range (ips_pipeline.c):
+position task (FreeRTOS)      prints RNG line, then every 250 ms (4 Hz)   (ips_pipeline.c):
                               -> median of last 3 -> EMA (300 ms), per anchor (ips_filter.c)
                               -> calibration d = a * d_meas + b_m
                               -> solve + DOP, dropping a blocked anchor   (ips_solver.c)
@@ -83,6 +83,14 @@ simulated walk is ~0.2 s more lag and ~5 cm more median error. Lower
 `IPS_TRACK_TAU_MS` if it feels slow; raise it if it still jumps.
 Most of the remaining jitter is uncalibrated ranges (see Calibration).
 
+**2026-12-06 (later): back to 4 Hz.** Position updates are paced to every
+250 ms (`IPS_SOLVE_PERIOD_MS`). Ranging still runs at ~14 ranges/s and every
+range feeds the filters, so each update uses the newest data. In the
+simulated walk this matches 14 Hz (error 0.42 m / 0.72 m, lag 0.92 s); on
+the stationary log the shown position jumps 0.41 m vs 0.36 m. 16 frames,
+the other way to get ~4 Hz, was clearly worse (0.60 m / 1.06 m, lag 1.5 s)
+because each anchor then updates only about once a second.
+
 ## Files
 
 | Path | Purpose |
@@ -136,7 +144,8 @@ RNG status values: `ok`, `noresp`, `timeout`, `novalid`, `rejected`,
 `unsupported`, `fail`, `range_bad` (distance above the limit),
 `start_fail`, `stale_report`. POS flags: `BAD_GEOMETRY`, `Z_CLAMPED`,
 `XY_CLAMPED`, `FEW_ANCHORS`, `NLOS_DROPPED`. An empty field means unknown.
-The mobile prints one set of POS lines after every range.
+The mobile prints one set of POS lines every 250 ms (4 Hz; menuconfig
+`IPS_SOLVE_PERIOD_MS`, 0 = after every range).
 
 ## Settings (menuconfig → "IPS mobile")
 
@@ -150,7 +159,7 @@ The mobile prints one set of POS lines after every range.
 | Drop anchor after N failures in a row | 3 | Re-found at the next scan |
 | Re-scan period while anchors are missing | 10 s | |
 | WiFi driver FTM log lines | off | Turn on to debug FTM timing |
-| Update after every range | on | Off = once per round |
+| Update as ranges come in / period | on / 250 ms (4 Hz) | 0 ms = after every range (~14 Hz). Off = once per round |
 | Median window | 3 | |
 | EMA time constant | 300 ms | Lower = follows faster, noisier. 0 = off |
 | Stale after | 1500 ms | Older anchors are left out of the solve |
@@ -203,7 +212,7 @@ larger "shown position jump per 0.25 s".
 From `project/`:
 
 ```bash
-python3 -m unittest discover -s tests -t . -v   # 36 tests, incl. C-vs-Python checks
+python3 -m unittest discover -s tests -t . -v   # 37 tests, incl. C-vs-Python checks
 python3 -m tools.sim_walk                       # writes eval/sample/synthetic_walk.csv
 python3 -m tools.sim_walk --compare             # old vs. new settings: error, rate, lag
 visual/build/ips_visual --replay eval/sample/synthetic_walk.csv

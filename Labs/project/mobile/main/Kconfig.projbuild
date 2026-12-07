@@ -112,11 +112,23 @@ menu "IPS mobile"
     menu "Filtering and solving"
 
         config IPS_SOLVE_EVERY_RANGE
-            bool "Update the position after every range (not once per round)"
+            bool "Update the position as new ranges come in (not once per round)"
             default y
             help
-                With N anchors this gives N times more position updates.
+                Solve on the newest ranges, paced by the period below,
+                instead of waiting for every anchor to be tried.
                 Off: solve once after every found anchor was tried.
+
+        config IPS_SOLVE_PERIOD_MS
+            int "Position update period (ms, 0 = after every range)"
+            depends on IPS_SOLVE_EVERY_RANGE
+            range 0 5000
+            default 250
+            help
+                250 = 4 position updates per second. Ranging still runs as
+                fast as the radio allows (~14 ranges/s with 8 frames) and
+                every range goes into the filters; only the solve and POS
+                lines are paced. 0 = solve after every range (~14 Hz).
 
         config IPS_MEDIAN_LEN
             int "Per-anchor median window (samples)"
