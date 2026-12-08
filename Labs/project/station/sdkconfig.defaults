@@ -5,3 +5,7 @@ CONFIG_IDF_TARGET="esp32s3"
 # FTM is off by default in ESP-IDF; the anchor is an FTM responder.
 CONFIG_ESP_WIFI_FTM_ENABLE=y
 CONFIG_ESP_WIFI_FTM_RESPONDER_SUPPORT=y
+
+# WiFi channel shared by every anchor and the mobile (must match).
+# Moved off 6 on 12-07: FTM sessions there were ~90% novalid.
+CONFIG_IPS_WIFI_CHANNEL=1

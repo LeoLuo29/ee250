@@ -12,3 +12,7 @@ CONFIG_ESP_WIFI_FTM_INITIATOR_SUPPORT=y
 # reads the visualizer's rate commands from this port.
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+
+# WiFi channel shared by every anchor and the mobile (must match).
+# Moved off 6 on 12-07: FTM sessions there were ~90% novalid.
+CONFIG_IPS_WIFI_CHANNEL=1
