@@ -1,6 +1,6 @@
 """Unit tests for the positioning math (tools/ips_ref.py), the config loader
 and header generator, and a cross-check of the mobile's C solver against
-the NumPy reference (engineering prompt, sections 6 and 11).
+the NumPy reference (DesignLog.txt, sections 6 and 11).
 
 Run from the project folder:
     python3 -m unittest discover -s tests -v

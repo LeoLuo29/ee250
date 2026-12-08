@@ -1,5 +1,5 @@
 """Fits per-anchor range calibration from logs taken at known distances
-(engineering prompt, section 8) and optionally writes it into
+(DesignLog.txt, section 8) and optionally writes it into
 config/anchors.json.
 
 Why: ESP32 FTM distances carry a roughly constant error per board (radio and

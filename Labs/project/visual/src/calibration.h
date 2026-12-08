@@ -1,4 +1,4 @@
-// Records calibration spots for tools/calib.py (engineering prompt, section 8).
+// Records calibration spots for tools/calib.py (DesignLog.txt, section 8).
 //
 // The mobile sits still at a measured position (x, y, z). For a set time, by
 // the mobile's own clock (so replays at any speed record the same data), every

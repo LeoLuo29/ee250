@@ -1,4 +1,4 @@
-"""Parser for the mobile ESP32's serial output (engineering prompt, section 5.3).
+"""Parser for the mobile ESP32's serial output (DesignLog.txt, section 5.3).
 
 This is the ONE parser for these lines. The visualizer and any logging or
 evaluation script import it from here, so every tool reads the same format.

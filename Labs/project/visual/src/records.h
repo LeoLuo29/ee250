@@ -1,4 +1,4 @@
-// Parser for the mobile ESP32's serial output (engineering prompt, section 5.3).
+// Parser for the mobile ESP32's serial output (DesignLog.txt, section 5.3).
 //
 // Machine-readable lines (comma-separated, no spaces):
 //   RNG,<t_ms>,<anchor_id>,<dist_cm>,<rtt_ps>,<rssi>,<frames>,<status>

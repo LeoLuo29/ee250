@@ -1,5 +1,5 @@
 """NumPy reference implementation of the mobile's positioning pipeline
-(engineering prompt, section 6): per-anchor filtering, calibration, the
+(DesignLog.txt, section 6): per-anchor filtering, calibration, the
 ftm3d / fixedz / rssi solvers with blocked-anchor rejection, the DOP
 uncertainty, and the alpha-beta position tracker.
 

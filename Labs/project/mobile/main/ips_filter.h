@@ -1,5 +1,5 @@
 /*
- * Filters (engineering prompt, section 6.1), pure C, no ESP-IDF
+ * Filters (DesignLog.txt, section 6.1), pure C, no ESP-IDF
  * dependencies. Mirrored by tools/ips_ref.py.
  *
  * 1. Per-anchor range filter: median over the last `len` samples, then an

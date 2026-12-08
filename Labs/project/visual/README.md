@@ -2,7 +2,7 @@
 
 A desktop app that shows the mobile ESP32's position live, as a moving trace.
 It reads the mobile's serial output over USB, the machine-readable `RNG,...`
-and `POS,...` lines (engineering prompt, section 5.3).
+and `POS,...` lines (DesignLog.txt, section 5.3).
 
 - **Top view (x-y)** and **side view (x-z)**, drawn to scale from
   `config/anchors.json`. Each shows:

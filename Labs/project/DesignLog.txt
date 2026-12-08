@@ -1,5 +1,5 @@
 
-This Document is the Engineering prompt of the final project. 
+Design log of the final project: the original idea, then the engineering spec we refined as we built it. 
 
 
 Original prompt: don't edit_____________ 

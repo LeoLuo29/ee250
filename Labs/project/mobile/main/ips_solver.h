@@ -1,5 +1,5 @@
 /*
- * Position solver for the indoor positioning system (engineering prompt,
+ * Position solver for the indoor positioning system (DesignLog.txt,
  * section 6.3 and 6.4).
  *
  * Pure C99 with no ESP-IDF dependencies, so the same file builds on the

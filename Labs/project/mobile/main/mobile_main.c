@@ -1,5 +1,5 @@
 /*
- * IPS mobile firmware (engineering prompt, section 5.2).
+ * IPS mobile firmware (DesignLog.txt, section 5.2).
  *
  * The mobile ESP32-S3 is a WiFi station that never joins a network. It:
  *   1. scans the anchors' channel for SSIDs "IPS_ANCHOR_<id>" and matches
