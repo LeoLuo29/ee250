@@ -96,5 +96,4 @@ AI use
 ------
 We used Claude (Anthropic) as a coding and research assistant for parts of
 the firmware, the Python tools and tests, the visualizer's setup window, and
-the writeup. Files written with AI help say so in a comment. We designed the
-system, ran all hardware tests and can explain every part of the code.
+the writeup. Files written with AI help say so in a comment.
